@@ -122,63 +122,38 @@ fn unregister_shortcut(app: &AppHandle, shortcut_str: &str) {
 /// Tauri 命令：绑定快捷键到方案
 #[tauri::command]
 pub fn bind_shortcut(app: AppHandle, shortcut: String, config_name: String) -> Result<(), String> {
-    // 检查方案是否存在
-    config::load_config(config_name.clone())?;
-
-    let mut settings = config::get_app_settings()?;
-
-    // 清理孤儿绑定：方案已被删除但 settings 里还残留的快捷键记录
-    // 注意：__default__ 是特殊的"恢复默认"绑定，不在 list_configs 里但必须保留
-    let existing_configs = config::list_configs().unwrap_or_default();
-    let before_len = settings.shortcuts.len();
-    settings.shortcuts.retain(|b| b.config_name == "__default__" || existing_configs.iter().any(|c| c.name == b.config_name));
-    let cleaned = before_len != settings.shortcuts.len();
-
-    // 检查冲突：同一快捷键不能绑定多个方案
-    if let Some(existing) = settings.shortcuts.iter().find(|b| b.shortcut == shortcut).cloned() {
-        if existing.config_name != config_name {
-            if cleaned { let _ = config::save_app_settings(settings); }
-            return Err(format!(
-                "快捷键 '{}' 已绑定到方案 '{}'",
-                shortcut, existing.config_name
-            ));
+    config::update_app_settings(|settings, presets| {
+        if !presets.iter().any(|c| c.name == config_name) {
+            return Err(format!("Config '{}' not found", config_name));
         }
-        if cleaned { let _ = config::save_app_settings(settings); }
-        return Ok(());
-    }
-
-    // 如果该方案已有绑定，先解绑旧的
-    if let Some(pos) = settings.shortcuts.iter().position(|b| b.config_name == config_name) {
-        let old = settings.shortcuts.remove(pos);
-        unregister_shortcut(&app, &old.shortcut);
-    }
-
-    // 注册新快捷键
-    let binding = ShortcutBinding {
-        shortcut: shortcut.clone(),
-        config_name,
-    };
-    register_shortcut(&app, &binding)?;
-
-    // 保存设置（含清理孤儿 + 新绑定）
-    settings.shortcuts.push(binding);
-    config::save_app_settings(settings)?;
-
-    Ok(())
+        settings.shortcuts.retain(|b| b.config_name == "__default__" || presets.iter().any(|c| c.name == b.config_name));
+        if let Some(existing) = settings.shortcuts.iter().find(|b| b.shortcut == shortcut) {
+            if existing.config_name != config_name {
+                return Err(format!("快捷键 '{}' 已绑定到方案 '{}'", shortcut, existing.config_name));
+            }
+            return Ok(());
+        }
+        if let Some(pos) = settings.shortcuts.iter().position(|b| b.config_name == config_name) {
+            let old = settings.shortcuts.remove(pos);
+            unregister_shortcut(&app, &old.shortcut);
+        }
+        let binding = ShortcutBinding { shortcut: shortcut.clone(), config_name };
+        register_shortcut(&app, &binding)?;
+        settings.shortcuts.push(binding);
+        Ok(())
+    })
 }
 
 /// Tauri 命令：解绑快捷键
 #[tauri::command]
 pub fn unbind_shortcut(app: AppHandle, config_name: String) -> Result<(), String> {
-    let mut settings = config::get_app_settings()?;
-
-    if let Some(pos) = settings.shortcuts.iter().position(|b| b.config_name == config_name) {
-        let binding = settings.shortcuts.remove(pos);
-        unregister_shortcut(&app, &binding.shortcut);
-        config::save_app_settings(settings)?;
-    }
-
-    Ok(())
+    config::update_app_settings(|settings, _| {
+        if let Some(pos) = settings.shortcuts.iter().position(|b| b.config_name == config_name) {
+            let binding = settings.shortcuts.remove(pos);
+            unregister_shortcut(&app, &binding.shortcut);
+        }
+        Ok(())
+    })
 }
 
 /// Tauri 命令：获取所有快捷键绑定

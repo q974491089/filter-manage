@@ -25,6 +25,17 @@ export const FEATURE_ICC_MARKET_REVIEW = "icc_market_review";
 export const FEATURE_PLAN_SHARE = "plan_share";
 /** NVIDIA 专用调色：仅远程开关明确开启时展示实验入口。 */
 export const FEATURE_NVIDIA_COLOR_BACKEND = "nvidia_color_backend";
+/** 安全客户端登录与手动云备份，正式版仅显式 true 时开放。 */
+export const FEATURE_CLIENT_LOGIN = "client_login";
+export const FEATURE_CLOUD_SYNC = "cloud_sync";
+
+export function isClientFeatureEnabled(
+  flags: Record<string, boolean>,
+  key: typeof FEATURE_CLIENT_LOGIN | typeof FEATURE_CLOUD_SYNC,
+  isDev: boolean,
+): boolean {
+  return isDev || flags[key] === true;
+}
 
 export interface FeatureFlagsState {
   version: number;

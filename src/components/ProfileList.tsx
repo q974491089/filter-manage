@@ -19,9 +19,11 @@ interface ProfileListProps {
   disabled?: boolean;
   onWriteBusyChange?: (busy: boolean) => void;
   onWriteFinished?: () => void;
+  /** 合并恢复完成后重新读取 ICC 列表；不应用或重置颜色。 */
+  refreshKey?: number;
 }
 
-function ProfileList({ activeProfile, onProfileSelect, showToast, selectedDeviceId, disabled = false, onWriteBusyChange, onWriteFinished }: ProfileListProps) {
+function ProfileList({ activeProfile, onProfileSelect, showToast, selectedDeviceId, disabled = false, onWriteBusyChange, onWriteFinished, refreshKey = 0 }: ProfileListProps) {
   const [profiles, setProfiles] = useState<IccProfile[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -46,7 +48,7 @@ function ProfileList({ activeProfile, onProfileSelect, showToast, selectedDevice
 
   useEffect(() => {
     loadData();
-  }, [loadData]);
+  }, [loadData, refreshKey]);
 
   useEffect(() => {
     const unlisten = getCurrentWebview().onDragDropEvent((event) => {

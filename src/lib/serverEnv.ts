@@ -32,6 +32,19 @@ export function serverEnv(): RuntimeEnv {
 }
 
 let initPromise: Promise<RuntimeEnv> | null = null;
+let requestVersion = 0;
+const listeners = new Set<(value: RuntimeEnv) => void>();
+
+function updateCurrent(value: RuntimeEnv) {
+  const changed = current.apiEnv !== value.apiEnv || current.isDev !== value.isDev;
+  current = value;
+  if (changed) for (const listener of listeners) listener(current);
+}
+
+export function subscribeServerEnv(listener: (value: RuntimeEnv) => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
 
 /**
  * 确保运行时环境已加载完成。
@@ -42,13 +55,15 @@ let initPromise: Promise<RuntimeEnv> | null = null;
  */
 export function ensureEnvReady(): Promise<RuntimeEnv> {
   if (!initPromise) initPromise = initServerEnv();
-  return initPromise;
+  return initPromise.then(() => current);
 }
 
 /** 启动时调用一次；之后切换环境由 switchApiEnv 更新缓存。 */
 export async function initServerEnv(): Promise<RuntimeEnv> {
+  const request = ++requestVersion;
   try {
-    current = await invoke<RuntimeEnv>("get_runtime_env");
+    const result = await invoke<RuntimeEnv>("get_runtime_env");
+    if (request === requestVersion) updateCurrent(result);
   } catch (e) {
     console.error("[ServerEnv] load failed:", e);
     // 静默：保持线上兜底值
@@ -62,6 +77,8 @@ export async function initServerEnv(): Promise<RuntimeEnv> {
  * 公告与更新检查在下次启动生效。
  */
 export async function switchApiEnv(env: ApiEnv): Promise<RuntimeEnv> {
-  current = await invoke<RuntimeEnv>("set_api_env", { env });
+  const request = ++requestVersion;
+  const result = await invoke<RuntimeEnv>("set_api_env", { env });
+  if (request === requestVersion) updateCurrent(result);
   return current;
 }

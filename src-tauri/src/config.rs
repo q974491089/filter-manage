@@ -107,13 +107,13 @@ impl Default for AppSettings {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub(crate) struct AppStore {
     /// 格式版本，当前为 1
-    version: u32,
+    pub(crate) version: u32,
     /// 默认预设名称
     #[serde(default)]
-    default_preset: Option<String>,
+    pub(crate) default_preset: Option<String>,
     /// 所有颜色预设
     #[serde(default)]
-    presets: Vec<ColorConfig>,
+    pub(crate) presets: Vec<ColorConfig>,
     /// 应用设置
     #[serde(default)]
     pub(crate) settings: AppSettings,
@@ -132,6 +132,12 @@ impl Default for AppStore {
 
 const APP_FILE: &str = "app.json";
 const DEFAULT_CONFIG_NAME: &str = "__default__";
+
+// 将云恢复的版本复核与配置提交串行化；所有配置写入先取本锁。
+static STORE_TRANSACTION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) fn lock_store() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    STORE_TRANSACTION.lock().map_err(|_| "配置状态锁不可用".into())
+}
 
 // ─── AppStore 读写 ───────────────────────────────────────────────────────────
 
@@ -206,6 +212,7 @@ fn app_path() -> Result<PathBuf, String> {
 // 迁移是幂等的，旧文件迁移成功后删除。
 
 pub fn migrate_legacy_files() -> Result<(), String> {
+    let _transaction = lock_store()?;
     let config_dir = get_config_dir()?;
     let mut store = read_store()?;
     let mut existing: std::collections::HashSet<String> =
@@ -326,6 +333,7 @@ pub fn migrate_legacy_files() -> Result<(), String> {
 
 #[tauri::command]
 pub fn save_config(config: ColorConfig) -> Result<(), String> {
+    let _transaction = lock_store()?;
     let mut store = read_store()?;
     if let Some(existing) = store.presets.iter_mut().find(|p| p.name == config.name) {
         *existing = config;
@@ -355,6 +363,7 @@ pub fn list_configs() -> Result<Vec<ColorConfig>, String> {
 
 #[tauri::command]
 pub fn delete_config(name: String) -> Result<(), String> {
+    let _transaction = lock_store()?;
     let mut store = read_store()?;
     let before = store.presets.len();
     store.presets.retain(|p| p.name != name);
@@ -373,6 +382,7 @@ pub fn delete_config(name: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn rename_config(old_name: String, new_name: String) -> Result<(), String> {
+    let _transaction = lock_store()?;
     if old_name == new_name {
         return Ok(());
     }
@@ -408,6 +418,7 @@ pub fn rename_config(old_name: String, new_name: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn save_default_config(config: ColorConfig) -> Result<(), String> {
+    let _transaction = lock_store()?;
     let mut store = read_store()?;
     if store.presets.iter().any(|p| p.name == DEFAULT_CONFIG_NAME) {
         return Ok(());
@@ -421,6 +432,7 @@ pub fn save_default_config(config: ColorConfig) -> Result<(), String> {
 
 #[tauri::command]
 pub fn overwrite_default_config(config: ColorConfig) -> Result<(), String> {
+    let _transaction = lock_store()?;
     let mut store = read_store()?;
     let mut default = config;
     default.name = DEFAULT_CONFIG_NAME.to_string();
@@ -446,8 +458,32 @@ pub fn get_app_settings() -> Result<AppSettings, String> {
     Ok(read_store()?.settings)
 }
 
+// 原生规则/快捷键修改必须在同一事务内读取和编辑设置，防止覆盖刚恢复的规则。
+pub(crate) fn update_app_settings<T>(
+    edit: impl FnOnce(&mut AppSettings, &[ColorConfig]) -> Result<T, String>,
+) -> Result<T, String> {
+    let (result, old, new) = update_settings_transaction(&STORE_TRANSACTION, read_store, write_store, edit)?;
+    crate::process_watcher::resubscribe_if_process_settings_changed(&old, &new);
+    Ok(result)
+}
+
+fn update_settings_transaction<T>(
+    transaction: &std::sync::Mutex<()>,
+    read: impl FnOnce() -> Result<AppStore, String>,
+    write: impl FnOnce(&AppStore) -> Result<(), String>,
+    edit: impl FnOnce(&mut AppSettings, &[ColorConfig]) -> Result<T, String>,
+) -> Result<(T, AppSettings, AppSettings), String> {
+    let _guard = transaction.lock().map_err(|_| "配置状态锁不可用")?;
+    let mut store = read()?;
+    let old = store.settings.clone();
+    let result = edit(&mut store.settings, &store.presets)?;
+    write(&store)?;
+    Ok((result, old, store.settings))
+}
+
 #[tauri::command]
 pub fn save_app_settings(mut settings: AppSettings) -> Result<(), String> {
+    let _transaction = lock_store()?;
     let mut store = read_store()?;
     // 前端设置表单不感知 contributor_id / api_env；整包保存时不能把它们清空。
     if settings.contributor_id.trim().is_empty() {
@@ -468,6 +504,7 @@ pub fn save_app_settings(mut settings: AppSettings) -> Result<(), String> {
 /// 用随机 UUID 而不是 MAC/MachineGuid：不采集硬件标识，后续登录可直接绑定账号。
 #[tauri::command]
 pub fn get_or_create_contributor_id() -> Result<String, String> {
+    let _transaction = lock_store()?;
     let mut store = read_store()?;
     if store.settings.contributor_id.trim().is_empty() {
         store.settings.contributor_id = uuid::Uuid::new_v4().to_string();
@@ -487,4 +524,37 @@ pub(crate) fn get_config_dir() -> Result<PathBuf, String> {
             .map_err(|e| format!("Failed to create config directory: {}", e))?;
     }
     Ok(app_dir)
+}
+
+#[cfg(test)]
+mod settings_transaction_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex, mpsc};
+
+    #[test]
+    fn native_settings_edits_read_after_a_pending_restore_and_keep_its_rules() {
+        let transaction = Arc::new(Mutex::new(()));
+        let state = Arc::new(Mutex::new(AppStore::default()));
+        let guard = transaction.lock().unwrap();
+        let (started, ready) = mpsc::channel();
+        let worker_transaction = transaction.clone();
+        let worker_state = state.clone();
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            update_settings_transaction(&worker_transaction,
+                || Ok(worker_state.lock().unwrap().clone()),
+                |store| { *worker_state.lock().unwrap() = store.clone(); Ok(()) },
+                |settings, _| { settings.shortcuts.push(ShortcutBinding {shortcut:"Ctrl+1".into(),config_name:"native".into()}); Ok(()) }
+            ).unwrap();
+        });
+        ready.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        state.lock().unwrap().settings.process_rules.push(ProcessRule {
+            id:"restored".into(),process_name:"game.exe".into(),config_name:"cloud".into(),enabled:true,restore_on_exit:true,
+        });
+        drop(guard);
+        worker.join().unwrap();
+        let saved = state.lock().unwrap();
+        assert_eq!(saved.settings.process_rules[0].id,"restored");
+        assert_eq!(saved.settings.shortcuts[0].config_name,"native");
+    }
 }

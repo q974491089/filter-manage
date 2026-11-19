@@ -2065,23 +2065,17 @@ pub fn add_process_rule(rule: ProcessRule) -> Result<(), String> {
     if rule.process_name.trim().is_empty() {
         return Err("进程名不能为空".into());
     }
-    config::load_config(rule.config_name.clone())?;
-
-    let mut settings = config::get_app_settings()?;
-
-    let lower = rule.process_name.to_lowercase();
-    if settings
-        .process_rules
-        .iter()
-        .any(|r| r.process_name.to_lowercase() == lower)
-    {
-        return Err(format!("进程 '{}' 已存在规则", rule.process_name));
-    }
-
-    settings.process_rules.push(rule);
-    config::save_app_settings(settings)?;
-    send_resubscribe();
-    Ok(())
+    config::update_app_settings(|settings, presets| {
+        if !presets.iter().any(|p| p.name == rule.config_name) {
+            return Err(format!("Config '{}' not found", rule.config_name));
+        }
+        let lower = rule.process_name.to_lowercase();
+        if settings.process_rules.iter().any(|r| r.process_name.to_lowercase() == lower) {
+            return Err(format!("进程 '{}' 已存在规则", rule.process_name));
+        }
+        settings.process_rules.push(rule);
+        Ok(())
+    })
 }
 
 #[tauri::command]
@@ -2090,28 +2084,22 @@ pub fn update_process_rule(rule: ProcessRule) -> Result<(), String> {
         return Err("进程名不能为空".into());
     }
 
-    let mut settings = config::get_app_settings()?;
-    if let Some(existing) = settings.process_rules.iter_mut().find(|r| r.id == rule.id) {
-        *existing = rule;
-        config::save_app_settings(settings)?;
-        send_resubscribe();
-        Ok(())
-    } else {
-        Err(format!("规则 '{}' 不存在", rule.id))
-    }
+    config::update_app_settings(|settings, _| {
+        if let Some(existing) = settings.process_rules.iter_mut().find(|r| r.id == rule.id) {
+            *existing = rule;
+            Ok(())
+        } else { Err(format!("规则 '{}' 不存在", rule.id)) }
+    })
 }
 
 #[tauri::command]
 pub fn delete_process_rule(id: String) -> Result<(), String> {
-    let mut settings = config::get_app_settings()?;
-    let before = settings.process_rules.len();
-    settings.process_rules.retain(|r| r.id != id);
-    if settings.process_rules.len() == before {
-        return Err(format!("规则 '{}' 不存在", id));
-    }
-    config::save_app_settings(settings)?;
-    send_resubscribe();
-    Ok(())
+    config::update_app_settings(|settings, _| {
+        let before = settings.process_rules.len();
+        settings.process_rules.retain(|r| r.id != id);
+        if settings.process_rules.len() == before { return Err(format!("规则 '{}' 不存在", id)); }
+        Ok(())
+    })
 }
 
 #[tauri::command]
@@ -2121,11 +2109,10 @@ pub fn get_running_processes() -> Result<Vec<RunningProcess>, String> {
 
 #[tauri::command]
 pub fn set_process_watcher_enabled(enabled: bool) -> Result<(), String> {
-    let mut settings = config::get_app_settings()?;
-    settings.process_watcher_enabled = enabled;
-    config::save_app_settings(settings)?;
-    send_resubscribe();
-    Ok(())
+    config::update_app_settings(|settings, _| {
+        settings.process_watcher_enabled = enabled;
+        Ok(())
+    })
 }
 
 #[tauri::command]

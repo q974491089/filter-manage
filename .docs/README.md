@@ -1,5 +1,23 @@
 # Agent 内部文档
 
+### 开发中 — 2026-11-20 · 登录与云端备份一期
+
+基于 v0.6.3 迁回 `34055a0` / `e10ae57` 中的安全登录与生命周期实现，保留已发布颜色恢复、显示后端及内置预览。新增显式手动备份和合并恢复；第一期整份快照 revision 防覆盖，不自动双向同步。
+
+| 类型 | 端 | 说明与原因 | 关键文件 | 文档 |
+|---|---|---|---|---|
+| 恢复功能 | 客户端前后端 | 邮箱验证码注册/密码登录、GitHub 授权、会话恢复及单次刷新；Bearer 仅在 Windows 凭据管理器与 Rust，环境/账号/意图变化取消旧任务 | auth.rs、auth_tests.rs、authLifecycle.ts、useClientAuth.ts、AuthModal.tsx、AccountMenu.tsx | [登录契约](./api/client-auth.md) |
+| 新功能 | 客户端前后端 | 预览全部有效本机 ICC（含未被方案引用的文件）与方案；上传需显式确认，本机内容变化或云端版本冲突后刷新并重新确认 | cloud_sync.rs、cloud_sync_model.rs、CloudSyncModal.tsx、cloudSyncState.ts | [云同步契约](./api/cloud-sync.md) |
+| 新功能 | Go market | 账号及环境隔离、不可变上传计划、HMAC 回执与持有证明、数据库 revision CAS、幂等提交及按账号授权下载 | internal/cloudsync/、api/cloudsync.go、cmd/market/main.go | API 仓库 docs/cloud-sync.md |
+| 新功能 | Worker/R2 | 私有 R2_SYNC binding；同内容全用户共用文件，已有公开对象直接复用；验证持有证明，精确 scope/hash/size/environment 授权及条件写 | worker/src/sync.js、token.js、wrangler.jsonc | API 仓库 worker/README.md |
+| 修复 | 客户端后端 | 本地合并前复核配置及 ICC 清单，失败撤销本次安装；同内容异名复用，同名异内容另名，保留本机默认/自启/后端；配置与文件写入锁消除应用内恢复竞态 | cloud_sync_files.rs、config.rs、icc.rs | [云同步契约](./api/cloud-sync.md) |
+| 修复 | Go market | 目录删除不能物理删除其他账号、分享或独立环境引用的文件；一期只删元数据，不自动 GC | market/service.go、repo.go | API 仓库 docs/cloud-sync.md |
+| 配置 | 客户端/Go | client_login/cloud_sync 默认关闭；开发构建可本地进入，正式版仅显式 true；预发须明确 CLOUD_SYNC_ENV=staging | featureFlags.ts、features/repo.go、config.go | [功能开关](./api/feature-flags.md) |
+
+验证记录：Windows Rust 全量测试 174 通过、3 项默认忽略（两个只读硬件探针、一个显式本机跨组件测试），cargo check --all-targets --locked 无错误或 Rust 编译警告；前端 67 项 Node 测试及 tsc/Vite 构建通过；Worker 115 项测试通过；Go 全量测试与 vet 通过，开启独立本机 PostgreSQL DSN 执行真实 schema/CAS/并发/回滚测试。另显式运行 Rust 原生跨组件测试 1 通过，串联真实 Go market HTTP、本机 PostgreSQL、实际 Worker handler 与内存桶：两个测试账号邮箱密码登录、上传/持有证明/提交、内容只存一份、旧版本 409、幂等提交、私有下载哈希校验及退出后 401。审查后另补 Unicode 名称对齐、快照封装空间、Default.icc 哨兵名复用、长任务重开预览恢复、设置事务及默认快捷键回归。
+
+实现未部署线上，未使用真实账号发送邮件或进行 GitHub 用户授权。真实云端联调前需创建关闭所有公网访问的新私有桶、部署 Worker 与 market、预发明确环境变量并启用测试开关。旧公开 ICC 继续兼容，不宣称既有公开文件已私有化；自动 GC 与过期计划清理不在一期。
+
 ### v0.6.3 — 2026-11-19 · 启动默认颜色恢复（已发布）
 
 此前启动仅将前端参数读取为默认值，没有在 watcher 初始化前同步恢复实际颜色；Windows 的持久 ICC 关联和驱动颜色状态可能遗留游戏配色。普通启动及开机自启现先复用默认方案恢复入口，再启动 WMI/reconcile；已有游戏仍可正常按规则应用方案。恢复失败留日志并继续启动监听，无新命令或字段。

@@ -25,10 +25,15 @@ tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
-reqwest = { version = "0.13", default-features = false, features = ["stream", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["stream", "rustls", "json"] }
 minisign-verify = "0.2"
 futures-util = "0.3"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "rt"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "sync"] }
+# 登录凭据只保存在 Windows 凭据管理器，必须显式启用原生后端。
+keyring = { version = "3", features = ["windows-native"] }
+time = { version = "0.3.47", features = ["parsing", "formatting"] }
+# ICC 内容寻址、传输校验与持有证明共用 SHA-256。
+sha2 = "0.10"
 png = "0.17"
 base64 = "0.22"
 windows-core = "0.58"

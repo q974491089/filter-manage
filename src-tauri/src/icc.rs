@@ -10,9 +10,15 @@ use winreg::RegKey;
 /// 「客户端能选、服务端拒收」的错位。
 const MAX_ICC_BYTES: usize = 2 * 1024 * 1024;
 
+// 本应用的 ICC 文件写入与云恢复的最终复核共用锁；不会改变屏幕颜色。
+static ICC_FILE_TRANSACTION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) fn lock_icc_files() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    ICC_FILE_TRANSACTION.lock().map_err(|_| "ICC 文件状态锁不可用".into())
+}
+
 /// 系统 ICC 配置文件目录。Windows 通常在 C 盘，但系统可能装在其它盘符，
 /// 用 %SystemRoot%（找不到时回退 C:\Windows）拼出真实路径。
-fn color_dir() -> PathBuf {
+pub(crate) fn color_dir() -> PathBuf {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
     PathBuf::from(root).join("System32\\spool\\drivers\\color")
 }
@@ -31,6 +37,7 @@ fn is_icc_ext(path: &std::path::Path) -> bool {
 /// 将打包的内置 ICC 文件安装到系统 ICC 目录（首次启动调用）
 #[tauri::command]
 pub fn install_builtin_icc_profiles(app: tauri::AppHandle) -> Result<u32, String> {
+    let _files = lock_icc_files()?;
     let color_dir = color_dir();
     let resource_dir = app.path().resource_dir()
         .map_err(|e| format!("Failed to get resource dir: {}", e))?
@@ -1678,6 +1685,7 @@ fn prepare_icc_profile_standard(
     profile_path: &str,
     device_id: Option<String>,
 ) -> Result<Vec<u8>, String> {
+    let _files = lock_icc_files()?;
     use windows::core::PCWSTR;
     use windows::Win32::UI::ColorSystem::*;
     let file_name = PathBuf::from(profile_path)
@@ -2241,6 +2249,7 @@ pub fn open_icc_directory() -> Result<(), String> {
 /// 返回导入后的文件名
 #[tauri::command]
 pub fn import_icc_profile(src_path: String) -> Result<String, String> {
+    let _files = lock_icc_files()?;
     let src = PathBuf::from(&src_path);
     let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     if ext != "icc" && ext != "icm" {
@@ -2283,6 +2292,7 @@ fn validate_icc_bytes(bytes: &[u8]) -> Result<(), String> {
 /// 同名且内容一致 → 直接复用（不重复写盘）；同名但内容不同 → 自动加序号。
 /// `tag` 只用于日志定位来源（market / share）。
 fn install_icc_bytes(bytes: &[u8], stem: &str, tag: &str) -> Result<String, String> {
+    let _files = lock_icc_files()?;
     let color_dir = color_dir();
     let mut file_name = format!("{}.icc", stem);
     let mut suffix = 2;

@@ -20,15 +20,28 @@ import AnnouncementModal from "./components/AnnouncementModal";
 import SharePlanModal from "./components/SharePlanModal";
 import ImportShareModal from "./components/ImportShareModal";
 import IccEffectPreviewModal from "./components/IccEffectPreviewModal";
+import AuthModal from "./components/AuthModal";
+import AccountMenu from "./components/AccountMenu";
+import MyInfoModal from "./components/MyInfoModal";
+import CloudSyncModal from "./components/CloudSyncModal";
 import { Icon } from "./components/Icon";
 import { useUpdater } from "./hooks/useUpdater";
 import { useAnnouncements } from "./hooks/useAnnouncements";
 import { useFeatureFlags } from "./hooks/useFeatureFlags";
 import { useDisplayColorBackend } from "./hooks/useDisplayColorBackend";
-import { FEATURE_PLAN_SHARE, FEATURE_NVIDIA_COLOR_BACKEND } from "./lib/featureFlags";
+import { useClientAuth } from "./hooks/useClientAuth";
+import {
+  FEATURE_PLAN_SHARE, FEATURE_NVIDIA_COLOR_BACKEND, FEATURE_CLIENT_LOGIN,
+  FEATURE_CLOUD_SYNC, FEATURE_ICC_MARKET_UPLOAD, isClientFeatureEnabled,
+} from "./lib/featureFlags";
 import { normalizeColorSettings, type DisplayColorApplyResult } from "./lib/displayColor";
 import { parseShareSlug } from "./lib/share";
-import { ensureEnvReady } from "./lib/serverEnv";
+import { ensureEnvReady, serverEnv, subscribeServerEnv } from "./lib/serverEnv";
+import {
+  authErrorMessage, authLogout, authLifecycle, authOwner, bindContributor,
+  isContributorConflict, isUnauthorizedError, isCancelledAuthError, type AuthSession,
+} from "./lib/auth";
+import { getContributorId } from "./lib/submissions";
 import { debugNote, setDebugRecording } from "./lib/debug";
 import type { RgbScaleMode } from "./lib/rgbScale";
 
@@ -137,6 +150,48 @@ function App() {
   const featureFlags = useFeatureFlags();
   const featureFlagsRef = useRef(featureFlags);
   featureFlagsRef.current = featureFlags;
+
+  const clientDevEntry = import.meta.env.DEV || featureFlags.runtimeEnv?.isDev === true;
+  const clientLoginEnabled = isClientFeatureEnabled(featureFlags.state.flags, FEATURE_CLIENT_LOGIN, clientDevEntry);
+  const cloudSyncEnabled = clientLoginEnabled && isClientFeatureEnabled(featureFlags.state.flags, FEATURE_CLOUD_SYNC, clientDevEntry);
+  const [showAuthModal, setShowAuthModal] = useState(false);
+  const [showMyInfoModal, setShowMyInfoModal] = useState(false);
+  const [showCloudSyncModal, setShowCloudSyncModal] = useState(false);
+  const [iccRefreshKey, setIccRefreshKey] = useState(0);
+  const [bindingIssue, setBindingIssue] = useState<{ kind: "conflict" | "retry"; message: string } | null>(null);
+  const [bindingPending, setBindingPending] = useState(false);
+  const bindingAttempt = useRef(0);
+  const bindingFlight = useRef<string | null>(null);
+  const { session, pending: authPending } = useClientAuth({
+    enabled: clientLoginEnabled,
+    onInvalidated: () => {
+      setShowMyInfoModal(false);
+      setShowCloudSyncModal(false);
+      setShowAuthModal(true);
+      showToast("error", "登录状态已失效，请重新登录");
+    },
+    onError: (message) => showToast("error", message),
+  });
+
+  useEffect(() => {
+    bindingAttempt.current++;
+    bindingFlight.current = null;
+    setBindingIssue(null);
+    setBindingPending(false);
+    setShowMyInfoModal(false);
+    setShowCloudSyncModal(false);
+  }, [session?.account.id, session?.apiEnv]);
+
+  useEffect(() => {
+    if (!clientLoginEnabled) { setShowAuthModal(false); setShowMyInfoModal(false); }
+    if (!cloudSyncEnabled || authPending) setShowCloudSyncModal(false);
+  }, [clientLoginEnabled, cloudSyncEnabled, authPending]);
+
+  useEffect(() => subscribeServerEnv(() => {
+    setShowAuthModal(false);
+    setShowMyInfoModal(false);
+    setShowCloudSyncModal(false);
+  }), []);
 
   /** 手动打开导入弹窗：不带预填 slug */
   const openImportShare = useCallback(() => {
@@ -563,6 +618,60 @@ function App() {
     } catch (err) {
       console.error("Failed to load configs:", err);
     }
+  }, []);
+
+  const handleAuthLoggedIn = useCallback((loggedIn: AuthSession) => {
+    if (loggedIn.apiEnv !== serverEnv().apiEnv || authLifecycle.current()?.account.id !== loggedIn.account.id) return;
+    setShowAuthModal(false);
+  }, []);
+
+  const handleAuthLogout = useCallback(async () => {
+    if (!authOwner()) return;
+    const env = serverEnv().apiEnv;
+    const pendingLogout = authLogout();
+    const generation = authLifecycle.generation();
+    try {
+      await pendingLogout;
+      if (serverEnv().apiEnv !== env || authLifecycle.generation() !== generation + 1) return;
+      setShowMyInfoModal(false);
+      setShowCloudSyncModal(false);
+      showToast("success", "已退出登录");
+    } catch (error) {
+      if (serverEnv().apiEnv === env && authLifecycle.isCurrent(generation) && !isCancelledAuthError(error)) showToast("error", authErrorMessage(error));
+    }
+  }, [showToast]);
+
+  const bindLegacySubmissions = useCallback(async () => {
+    const owner = authOwner();
+    const loggedIn = authLifecycle.current();
+    if (!owner || !loggedIn || bindingFlight.current === owner) return;
+    const attempt = ++bindingAttempt.current;
+    bindingFlight.current = owner;
+    const isCurrent = () => attempt === bindingAttempt.current && owner === authOwner();
+    setBindingPending(true);
+    setBindingIssue(null);
+    try {
+      const contributorId = await getContributorId();
+      if (!isCurrent()) return;
+      await bindContributor(contributorId, loggedIn.account.displayName);
+      if (isCurrent()) showToast("success", "本机旧投稿已关联到当前账号");
+    } catch (error) {
+      if (!isCurrent() || isUnauthorizedError(error) || isCancelledAuthError(error)) return;
+      const conflict = isContributorConflict(error);
+      const message = conflict ? "旧投稿属于其他账号，未关联到当前账号。新投稿会归当前账号。" : "旧投稿暂未关联，可在这里重新尝试。";
+      setBindingIssue({ kind: conflict ? "conflict" : "retry", message });
+      debugNote(`bind-contributor: ${authErrorMessage(error)}`);
+    } finally {
+      if (bindingFlight.current === owner) bindingFlight.current = null;
+      if (isCurrent()) setBindingPending(false);
+    }
+  }, [showToast]);
+
+  const handleCloudRestored = useCallback(async (isCurrent: () => boolean) => {
+    const result = await invoke<ColorConfig[]>("list_configs");
+    if (!isCurrent()) return;
+    setConfigs(result);
+    setIccRefreshKey((value) => value + 1);
   }, []);
 
   useEffect(() => {
@@ -1363,14 +1472,17 @@ function App() {
             closeDetail={ann.closeDetail}
           />
 
-          <button
-            data-name="settings-button"
-            onClick={() => setShowSettingsModal(true)}
-            className="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-primary/10 transition-colors"
-            title="设置"
-          >
-            <Icon name="settings" className="text-[20px]" />
-          </button>
+          <AccountMenu
+            session={session}
+            loginEnabled={clientLoginEnabled}
+            cloudSyncEnabled={cloudSyncEnabled}
+            authPending={authPending}
+            onOpenLogin={() => setShowAuthModal(true)}
+            onOpenMyInfo={() => setShowMyInfoModal(true)}
+            onOpenCloudSync={() => session ? setShowCloudSyncModal(true) : setShowAuthModal(true)}
+            onOpenSettings={() => setShowSettingsModal(true)}
+            onLogout={() => void handleAuthLogout()}
+          />
 
         </div>
       </header>
@@ -1409,6 +1521,7 @@ function App() {
         <div className="grid grid-cols-12 h-full gap-md p-md items-stretch">
           <div data-name="profile-panel" className="col-span-3 flex flex-col min-h-0 h-full">
             <ProfileList
+              refreshKey={iccRefreshKey}
               activeProfile={activeProfile}
               onProfileSelect={handleProfileChange}
               showToast={showToast}
@@ -1545,7 +1658,39 @@ function App() {
           setShowSettingsModal(false);
           setShowAboutModal(true);
         }}
-        onApiEnvChanged={() => void featureFlags.refresh()}
+        onApiEnvChanged={() => {
+          setShowAuthModal(false);
+          setShowMyInfoModal(false);
+          setShowCloudSyncModal(false);
+        }}
+      />
+
+      <AuthModal
+        open={clientLoginEnabled && showAuthModal}
+        onClose={() => setShowAuthModal(false)}
+        showToast={showToast}
+        onLoggedIn={handleAuthLoggedIn}
+      />
+
+      {session && clientLoginEnabled ? (
+        <MyInfoModal
+          open={showMyInfoModal}
+          onClose={() => setShowMyInfoModal(false)}
+          session={session}
+          onOpenSettings={() => setShowSettingsModal(true)}
+          onOpenCloudSync={cloudSyncEnabled ? () => setShowCloudSyncModal(true) : undefined}
+          bindingIssue={bindingIssue}
+          bindingPending={bindingPending}
+          onRetryBinding={featureFlags.isEnabled(FEATURE_ICC_MARKET_UPLOAD) ? () => void bindLegacySubmissions() : undefined}
+        />
+      ) : null}
+
+      <CloudSyncModal
+        open={showCloudSyncModal}
+        enabled={cloudSyncEnabled}
+        session={session}
+        onClose={() => setShowCloudSyncModal(false)}
+        onRestored={handleCloudRestored}
       />
 
       <SharePlanModal

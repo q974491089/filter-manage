@@ -20,6 +20,10 @@ mod updater;
 mod announcements;
 mod amd;
 mod admin;
+mod auth;
+mod cloud_sync_files;
+mod cloud_sync_model;
+mod cloud_sync;
 
 use tauri::{Emitter, Manager};
 
@@ -309,6 +313,23 @@ pub fn run() {
             // 接口环境（线上/预发，仅开发构建可切换）
             server_env::get_runtime_env,
             server_env::set_api_env,
+            // 登录：Bearer 仅留在 Rust 与 Windows 凭据管理器。
+            auth::auth_get_providers,
+            auth::auth_send_email_code,
+            auth::auth_email_register,
+            auth::auth_email_login,
+            auth::auth_github_start,
+            auth::auth_cancel_oauth,
+            auth::auth_cancel_email,
+            auth::auth_market_request,
+            auth::auth_get_session,
+            auth::auth_refresh,
+            auth::auth_logout,
+            auth::auth_bind_contributor,
+            cloud_sync::cloud_sync_preview,
+            cloud_sync::cloud_sync_status,
+            cloud_sync::cloud_sync_upload,
+            cloud_sync::cloud_sync_restore,
             // Debug recorder（左上角图标连点 10 次 → 授权 → 记录 → 桌面报告）
             debug_recorder::debug_start,
             debug_recorder::debug_stop,

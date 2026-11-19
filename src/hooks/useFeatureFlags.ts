@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "../lib/ipc";
 import { isFeatureEnabled } from "../lib/featureFlags";
 import type { FeatureFlagsState } from "../lib/featureFlags";
+import { ensureEnvReady, serverEnv, subscribeServerEnv, type RuntimeEnv } from "../lib/serverEnv";
 
 /**
  * 两段式加载功能开关：
@@ -17,16 +18,20 @@ export function useFeatureFlags() {
     flags: {},
     source: "none",
   });
+  const [runtimeEnv, setRuntimeEnv] = useState<RuntimeEnv | null>(null);
   // 环境切换/连续 refresh 的竞态保护：只采纳最新一次的结果
   const seqRef = useRef(0);
 
   const refresh = useCallback(async () => {
     const seq = ++seqRef.current;
+    const environment = await ensureEnvReady();
+    if (seqRef.current !== seq) return;
+    setRuntimeEnv(environment);
 
     // 阶段 1：缓存先渲染
     try {
       const cached = await invoke<FeatureFlagsState>("get_cached_feature_flags");
-      if (seqRef.current !== seq) return;
+      if (seqRef.current !== seq || serverEnv().apiEnv !== environment.apiEnv) return;
       setState(cached);
     } catch {
       // 缓存读不出来不阻塞后续请求
@@ -35,20 +40,27 @@ export function useFeatureFlags() {
     // 阶段 2：请求最新配置；失败 → 清空（fail-closed）
     try {
       const remote = await invoke<FeatureFlagsState>("fetch_feature_flags");
-      if (seqRef.current !== seq) return;
+      if (seqRef.current !== seq || serverEnv().apiEnv !== environment.apiEnv) return;
       setState(remote);
     } catch (e) {
-      if (seqRef.current !== seq) return;
+      if (seqRef.current !== seq || serverEnv().apiEnv !== environment.apiEnv) return;
       console.error("[FeatureFlags] fetch failed, 受控入口按关闭处理:", e);
       setState({ version: 0, flags: {}, source: "unavailable" });
     }
   }, []);
 
   useEffect(() => {
+    const unsubscribeEnv = subscribeServerEnv((value) => {
+      seqRef.current++;
+      setRuntimeEnv(value);
+      setState({ version: 0, flags: {}, source: "none" });
+      void refresh();
+    });
     void refresh();
+    return () => { seqRef.current++; unsubscribeEnv(); };
   }, [refresh]);
 
   const isEnabled = (key: string) => isFeatureEnabled(state.flags, key);
 
-  return { state, isEnabled, refresh };
+  return { state, runtimeEnv, isEnabled, refresh };
 }

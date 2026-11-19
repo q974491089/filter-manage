@@ -66,14 +66,19 @@ pub struct RuntimeEnv {
 pub fn get_runtime_env() -> RuntimeEnv {
     let dev = is_dev();
     let stored = stored_api_env();
-    let (hosts, market) = resolve(&stored, dev);
+    runtime_env(&stored, dev)
+}
+
+fn runtime_env(stored: &str, dev: bool) -> RuntimeEnv {
+    let (hosts, market) = resolve(stored, dev);
     RuntimeEnv {
         is_dev: dev,
-        api_env: if stored.is_empty() {
-            ENV_PRODUCTION.to_string()
+        api_env: if dev && stored == ENV_STAGING {
+            ENV_STAGING
         } else {
-            stored
-        },
+            ENV_PRODUCTION
+        }
+        .to_string(),
         api_hosts: hosts.into_iter().map(String::from).collect(),
         market_api_base: market.to_string(),
     }
@@ -82,7 +87,7 @@ pub fn get_runtime_env() -> RuntimeEnv {
 /// 切换接口环境并持久化到 app.json。仅开发构建可用；正式版直接拒绝。
 /// 返回切换后的运行时环境，前端据此刷新 UI。
 #[tauri::command]
-pub fn set_api_env(env: String) -> Result<RuntimeEnv, String> {
+pub fn set_api_env(app: tauri::AppHandle, env: String) -> Result<RuntimeEnv, String> {
     if !is_dev() {
         return Err("接口环境切换仅在开发构建（tauri dev）中可用".into());
     }
@@ -90,6 +95,8 @@ pub fn set_api_env(env: String) -> Result<RuntimeEnv, String> {
     if env != ENV_PRODUCTION && env != ENV_STAGING {
         return Err(format!("未知环境：{env}"));
     }
+    let previous = get_runtime_env();
+    let transaction = crate::config::lock_store()?;
     let mut store = crate::config::read_store()?;
     // 线上持久化为空串（缺省值），避免正式版残留预发地址
     store.settings.api_env = if env == ENV_PRODUCTION {
@@ -98,7 +105,12 @@ pub fn set_api_env(env: String) -> Result<RuntimeEnv, String> {
         env
     };
     crate::config::write_store(&store)?;
-    Ok(get_runtime_env())
+    drop(transaction);
+    let next = get_runtime_env();
+    if previous.api_env != next.api_env {
+        crate::auth::environment_changed(&app)?;
+    }
+    Ok(next)
 }
 
 #[cfg(test)]
@@ -125,5 +137,26 @@ mod tests {
         let (hosts, market) = resolve("", true);
         assert_eq!(hosts, PROD_API_HOSTS.to_vec());
         assert_eq!(market, PROD_MARKET_API);
+    }
+
+    #[test]
+    fn reported_environment_matches_the_resolved_endpoint() {
+        for (stored, dev, expected) in [
+            (ENV_STAGING, false, ENV_PRODUCTION),
+            ("invalid", true, ENV_PRODUCTION),
+            (ENV_STAGING, true, ENV_STAGING),
+            ("", true, ENV_PRODUCTION),
+        ] {
+            let runtime = runtime_env(stored, dev);
+            assert_eq!(runtime.api_env, expected);
+            assert_eq!(
+                runtime.market_api_base,
+                if expected == ENV_STAGING {
+                    STAGING_API
+                } else {
+                    PROD_MARKET_API
+                }
+            );
+        }
     }
 }

@@ -2,6 +2,14 @@
 @tailwind components;
 @tailwind utilities;
 
+/* DESIGN.md layers for account popovers and the login/cloud dialogs. */
+@layer utilities {
+  .z-base { z-index: 0; }
+  .z-dropdown { z-index: 50; }
+  .z-modal-backdrop { z-index: 100; }
+  .z-modal-panel { z-index: 110; }
+}
+
 /* ── Light Theme (Filter Manage) ── */
 :root {
   /* Surface */
