@@ -1480,9 +1480,20 @@ function App() {
             onOpenLogin={() => setShowAuthModal(true)}
             onOpenMyInfo={() => setShowMyInfoModal(true)}
             onOpenCloudSync={() => session ? setShowCloudSyncModal(true) : setShowAuthModal(true)}
-            onOpenSettings={() => setShowSettingsModal(true)}
             onLogout={() => void handleAuthLogout()}
           />
+
+          <div aria-hidden="true" className="w-px h-6 shrink-0 bg-outline-variant/30 mx-sm" />
+
+          <button
+            data-name="settings-button"
+            onClick={() => setShowSettingsModal(true)}
+            className="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-primary/10 hover:text-primary transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
+            title="设置"
+            aria-label="设置"
+          >
+            <Icon name="settings" className="text-[20px]" />
+          </button>
 
         </div>
       </header>
