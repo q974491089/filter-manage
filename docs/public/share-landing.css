@@ -92,11 +92,33 @@ html.dark {
 
 .fm-share-meta {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: 4px 12px;
   margin-top: 6px;
   font-size: 12px;
   color: var(--vp-c-text-2, rgba(0, 0, 0, 0.45));
+}
+
+.fm-share-author {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.fm-share-avatar {
+  display: block;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  object-fit: cover;
+  border: 1px solid var(--vp-c-divider, #e2e2e3);
+  border-radius: 50%;
+  background: var(--vp-c-bg-soft, #f6f6f7);
+}
+
+.fm-share-avatar[hidden] {
+  display: none;
 }
 
 .fm-share-meta .mono {

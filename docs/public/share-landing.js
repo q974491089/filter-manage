@@ -32,6 +32,19 @@
       .replaceAll("'", "&#39;");
 
   const assetUrl = (key) => (key ? `${ASSET_BASE}/${key}` : "");
+  const AVATAR_POSITIONS = Object.freeze({
+    "anime-summer": "50% 50%", "anime-ink": "50% 50%",
+    "anime-peach": "50% 50%", "anime-jade": "50% 50%",
+    "beach-waves": "50% 50%", "beach-lagoon": "50% 50%",
+    "beach-sunset": "50% 50%", "beach-harbor": "50% 50%",
+    "landscape-peaks": "40% 50%", "landscape-pines": "50% 35%",
+    "landscape-lake": "30% 50%", "landscape-ink": "50% 50%",
+  });
+
+  function authorAvatar(identifier) {
+    if (typeof identifier !== "string" || !Object.hasOwn(AVATAR_POSITIONS, identifier)) return "";
+    return `<img id="fm-author-avatar" class="fm-share-avatar" src="${ASSET_BASE}/avatars/v1/${identifier}.jpg" alt="" width="28" height="28" style="object-position:${AVATAR_POSITIONS[identifier]}" referrerpolicy="no-referrer">`;
+  }
 
   // ─── 内置预览：浏览器本地渲染模拟效果（与客户端 Rust 渲染同一套数学） ───
   //
@@ -250,7 +263,7 @@
       '<div class="fm-share-kicker">Filter Manage 方案分享</div>' +
       `<h1 class="fm-share-title">${esc(item.title)}</h1>` +
       '<div class="fm-share-meta">' +
-      (item.contributorName ? `<span>由 ${esc(item.contributorName)} 分享</span>` : "") +
+      `<span class="fm-share-author">${authorAvatar(item.avatarId)}<span>${item.contributorName ? `由 ${esc(item.contributorName)} 分享` : "匿名分享"}</span></span>` +
       `<span>${esc(new Date(item.createdAt).toLocaleDateString("zh-CN"))}</span>` +
       `<span>${esc(item.importCount)} 次导入</span>` +
       "</div></div>" +
@@ -300,6 +313,8 @@
       " · 免费开源的 Windows ICC / NVIDIA 颜色管理工具</p>" +
       "</div></div>";
 
+    const avatar = document.getElementById("fm-author-avatar");
+    avatar?.addEventListener("error", () => { avatar.hidden = true; }, { once: true });
     const openBtn = document.getElementById("fm-open-client");
     const hint = document.getElementById("fm-client-hint");
     openBtn?.addEventListener("click", () => {

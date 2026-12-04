@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import { onRequestGet } from '../edge-functions/s/[[default]].js';
 
 const root = new URL('../', import.meta.url);
@@ -16,6 +17,30 @@ for (const scene of ['cs2', 'deltaforce', 'valorant']) {
   const image = await readFile(new URL(`game-previews/${scene}.jpg`, dist));
   assert.equal(image[0], 0xff);
   assert.equal(image[1], 0xd8, `${scene} is not a JPEG`);
+}
+
+const avatarCatalog = JSON.parse(await readFile(new URL('public/avatars/catalog.json', root), 'utf8'));
+const landingScript = await readFile(new URL('share-landing.js', dist), 'utf8');
+for (const avatar of [...avatarCatalog, ...[undefined, '', '__proto__', 'constructor', '../photo', 'https://example.com/a.jpg', 'data:image/webp;base64,cHJpdmF0ZQ==', '" onerror="alert(1)'].map(id => ({ id }))]) {
+  const container = { innerHTML: '' };
+  const events = new Map();
+  const image = { hidden: false, addEventListener: (event, listener) => events.set(event, listener) };
+  vm.runInNewContext(landingScript, {
+    document: { getElementById: (id) => id === 'fm-share-root' ? container : id === 'fm-author-avatar' ? image : null },
+    location: { pathname: '/s/0123456789abcdefghijkL' },
+    fetch: async () => Response.json({ item: { slug: '0123456789abcdefghijkL', title: '安全分享', contributorName: '<script>private</script>', avatarId: avatar.id, color: {}, createdAt: '2026-11-28T00:00:00Z', importCount: 0 } }),
+  });
+  await new Promise(setImmediate);
+  assert.match(container.innerHTML, /&lt;script&gt;private&lt;\/script&gt;/);
+  assert.ok(!container.innerHTML.includes('<script>private</script>'));
+  if (avatar.file) {
+    assert.ok(container.innerHTML.includes(`https://filter-manage-download.xyls.us.kg/avatars/v1/${avatar.file}`), `missing avatar ${avatar.id}`);
+    assert.ok(container.innerHTML.includes(`object-position:${avatar.position}`));
+    events.get('error')();
+    assert.equal(image.hidden, true);
+  } else {
+    assert.ok(!container.innerHTML.includes('/avatars/v1/'), 'unknown or custom avatar caused an image request');
+  }
 }
 
 const realFetch = globalThis.fetch;
@@ -52,4 +77,4 @@ try {
 } finally {
   globalThis.fetch = realFetch;
 }
-console.log(`Share routing, metadata escaping, scene cards and built assets passed (${fileURLToPath(dist)}).`);
+console.log(`Share routing, metadata escaping, all twelve avatars, unsafe avatar rejection, scene cards and built assets passed (${fileURLToPath(dist)}).`);

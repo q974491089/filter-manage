@@ -1,5 +1,23 @@
 # 客户端账号与登录（Client Auth）— 服务端契约
 
+> 2026-12-04 上线前加固（源码已完成，待合并部署与打包发布）：
+> - 新增未登录态邮箱找回密码：`POST /api/market/auth/email/reset/send-code`（防账号枚举，仅对 ACTIVE 绑定邮箱发信，共享 60s 冷却与小时限流）与 `POST /api/market/auth/email/reset-password`（独立 `email_reset_codes` 表，验证后更新密码、吊销全部历史会话并签发新会话）；客户端新增 `auth_send_password_reset_code`、`auth_reset_email_password` IPC 与登录弹窗「忘记密码？」入口，本地凭据勾选文案统一为「记住密码」。
+> - 远程开关门控闭环（端到端）：后台 `client_login` / `cloud_sync` 同时管控客户端 UI、Rust 运行时与 Go `cmd/market` 服务端（复用共享库 `feature_flags` 表，3 秒缓存 + 异常 fail-closed）；关闭后抓包伪造前端或直调 `/api/market/auth/*`（保留 `/logout` 供注销）和 `/api/market/sync*` 均返回 `503 feature_disabled`（OAuth 浏览器回调返回 503 HTML 提示页），开发模式亦严格遵循后台显式下发的 `false`，窗口聚焦自动刷新（10s 节流），市场投稿在登录关闭时自动降级匿名 `contributorId`。
+> - OAuth 回调与安全细节：GitHub 与通用 OAuth 回调统一 `Cache-Control: no-store`、`Referrer-Policy: no-referrer` 及友好中文 HTML 错误页；修复 `ipLimiter` 按 key 自身窗口裁剪；`cmd/market` 启动每小时过期认证记录清理任务；修复客户端 OAuth 绑定 401 会话失效同步与 `account.rs` 安全白名单错误细分；管理端用户管理补齐 `linuxdo` / `linuxsb` provider 筛选与展示。
+> - 用户已手测真实 QQ/Gmail 验证码送达与真实浏览器 GitHub 登录/绑定流程通过。
+>
+> 2026-11-29 线上：生产 market 已提升预发验证过的同一镜像 `ee820a0a0dd6`，版本 `oauth-binding-prod-20261129`。个人资料、邮箱/密码安全及 GitHub 显式绑定生效；生产库已备份，现有数据指纹和三条旧分享检查一致，36 项部署后检查通过，临时账号及所有身份/会话/state/票据已清理。线上 API/admin 和全部预发容器未变化。真实 GitHub 授权由用户手测，正式客户端安装包未发布。
+>
+> 2026-11-29 预发：GitHub 绑定已部署 `oauth-binding-20261129`，43 项检查通过；线上/预发继续复用既有 GitHub 应用和各自 callback，无需新增绑定回调。两环境公网绑定接口未登录均为 401。
+>
+> 第三方登录扩展为 github/linuxdo/linuxsb，补充“我的信息”中的显式账号绑定。Linux DO 固定使用公开发现文档的 OAuth 端点，Linux SB 要求从其登录后的应用文档配置授权/token/userinfo 地址；两家均需独立应用凭据，当前均未启用，providers 不返回。
+
+第三方绑定使用 `POST /api/market/auth/{provider}/link/start {port,currentPassword?}`，已设密码账号校验当前 Filter Manage 密码；无密码账号要求 15 分钟内原始登录。返回授权 URL，浏览器回调只创建绑定票据；原生客户端携发起会话通过 `POST /api/market/auth/oauth/link/complete {ticket}` 完成绑定。普通 ticket 端点不能兑换绑定票据，其他会话不能代领。票据消费、身份唯一性检查、当前令牌轮换和其他会话吊销处于同一事务；账号 ID、邮箱、密码及投稿不因绑定改变，冲突返回 409，不合并账号。
+
+新增 IPC：`auth_oauth_start({provider})`、`auth_oauth_link_start({provider,currentPassword?})`。旧 `auth_github_start` 保留。`auth://oauth` 新增 `provider` 和 `purpose:login|link`，绑定完成须原生保存成功且结果账号与发起账号一致才发布成功；关闭、取消、切账号或环境会拒绝旧结果。私有会话令牌/第三方凭据不返回 WebView，资料缓存刷新 provider 状态。
+
+> 个人资料与账号安全历史记录（2026-11-25）：此前预发快照 `3d7c9452` 的 58 项联调通过，临时账号和验证码已清理；当前线上状态见本文开头的 2026-11-29 记录。
+> GitHub 部署状态（2026-11-24）：线上与预发均已启用，公开 providers 返回 email/github；start 返回 302，redirect_uri 为各自环境的 HTTPS callback，含 state 与 S256 PKCE。本次更新线上 market 运行配置并重建容器，镜像未变化；真实 GitHub 用户授权及 ticket 兑换尚未实测。
 > 状态（2026-11-20）：v0.6.3 正式客户端仍为无登录版本；此前登录与会话加固代码已迁回 `codex/login-cloud-sync` 开发分支，并接入云端备份一期。安全令牌与生命周期回归通过，真实邮箱/GitHub 全流程及新版云端服务尚未部署验证。历史预发记录在本文后续章节保留，不能据此判断当前线上镜像。
 > 服务端位于 `filter-manage-api/internal/userauth`（实际源码 `server-go/internal/userauth`），客户端使用原生 Windows 凭据、环境隔离及 Rust 管理的授权回调。
 > 正式客户端固定线上，开发构建可切预发；真实账号联调需确认目标服务版本。
@@ -28,12 +46,14 @@
 按 `id` 渲染入口：`email` 是应用内表单；带 `startUrl` 的是重定向流，
 客户端在 `startUrl` 后拼 `?port=<本地监听端口>` 让浏览器 302 回来。
 
-### 邮箱注册 / 登录（已可用）
+### 邮箱注册 / 登录 / 找回密码（已可用）
 
 ```
-POST /api/market/auth/email/send-code  {email} → 202 {ok, expiresIn}（同邮箱 60s 冷却、3 条/时、每 IP 10 条/时）
-POST /api/market/auth/email/register   {email, password, displayName?, code} → Session
-POST /api/market/auth/email/login      {email, password}                     → Session
+POST /api/market/auth/email/send-code        {email}                          → 202 {ok, expiresIn}（同邮箱 60s 冷却、3 条/时、每 IP 10 条/时）
+POST /api/market/auth/email/register         {email, password, displayName?, code} → 201 Session
+POST /api/market/auth/email/login            {email, password}                → 200 Session
+POST /api/market/auth/email/reset/send-code  {email}                          → 202 {ok, expiresIn}（防枚举，仅对已注册且 ACTIVE 账号发信，共享冷却与限流）
+POST /api/market/auth/email/reset-password   {email, code, password}          → 200 Session（重置密码、吊销全部旧会话并签发新会话）
 ```
 
 密码 ≥ 8 字符（bcrypt-12）；登录错误统一 401（不区分「邮箱不存在」和「密码错误」）。
@@ -62,6 +82,71 @@ POST /api/market/auth/email/login      {email, password}                     →
 
 `start` 前先起本地监听（`127.0.0.1` 随机端口 1024-65535）；ticket 5 分钟有效、
 只能用一次。未配置时 `providers` 不会返回 github，`start` 答 503。
+
+### 浏览器授权回执页（2026-11-30）
+
+本地 `/callback` 收到合法 ticket 后返回客户端内置的 `src-tauri/src/auth_callback.html`，不依赖线上静态资源。页面复用品牌图标，按用户要求与 admin/分享面板的 Web 品牌保持一致：浅色主色 `#7c3aed` 配白字，浅紫背景与白卡片复用 admin token；深色主色 `#a78bfa` 配深色字，背景/卡片/正文沿用官网分享页的深色中性色。按钮、确认图标及焦点环同用紫色，卡片圆角、阴影及顶部淡紫色背景参考分享面板；规范见 `DESIGN.md` 的 Browser Authorization Pages。支持窄屏与减少动态效果偏好；采用「授权成功」及「请返回 Filter Manage，继续刚才的操作。」的简洁文案。此标题表示浏览器授权步骤完成，不代表票据兑换、绑定事务或 Windows 凭据保存已经成功，最终状态仍以 `auth://oauth` 为准。
+
+「关闭页面」仅由用户点击后尝试关闭当前标签；浏览器拒绝时提示手动关闭并返回应用，不通过自定义协议唤起应用。脚本尽力从当前历史条目移除 ticket 查询参数，不读取或展示凭据、不进行网络请求。HTML/图标离线内置；HTTP 设置 `Cache-Control: no-store`、`Referrer-Policy: no-referrer`、`nosniff` 和禁止外部资源/连接/嵌入的 CSP。禁用脚本仍能阅读回执与手动关闭提示。
+
+此变更仅属于客户端原生内置页面，需完整重启开发客户端或重新打包后生效；刷新已经完成的旧一次性回调地址不能预览新版。HTTP/IPC 参数、票据兑换、账号和环境隔离规则保持原契约。
+
+## 个人资料与账号安全（2026-11-24）
+
+「我的信息」不展示生产/预发环境；环境标签仍保留在安全 IPC 中用于账号/环境隔离。资料显示头像首字、昵称、账号 ID 与注册时间；昵称真实保存。邮箱支持绑定、更换和验证，密码支持首次设置和修改，GitHub 行只展示真实身份状态。旧投稿关联、云端备份和应用设置入口保留。
+
+客户端资料缓存（2026-11-27）：公开资料通过版本化 localStorage 按账号/环境长期保存，没有自动删除期限，重启后仅在原生登录会话恢复成功时读取对应快照。打开先显示缓存；距离上次服务端校验不足 24 小时直接复用，超过一天或原生会话带回更新的账号资料时后台刷新，相同登录意图的并发加载共享一次 IPC。昵称、邮箱和密码操作成功后立即更新并持久化已确认字段，修改不延长其他安全字段的校验周期；会话续期和同账号重新登录保留缓存，切账号/环境只读取各自数据。退出、会话失效或 401 删除当前账号/环境的缓存，旧请求不能覆盖新快照。缓存损坏时删除并重新获取，存储不可用时退回内存；网络失败保留已有资料并允许强制重试。只序列化明确的公开资料字段和校验时间，不存令牌、密码、验证码或随登录时间变化的重新认证标志；强认证要求由当前服务端请求裁定。
+
+### 本机头像（2026-11-27）
+
+资料弹窗和顶栏账号按钮共用 `AccountAvatar`。2026-11-28 按用户反馈将 Thumbs 卡通插画替换为 12 张图片，分「二次元」「海滩」「山水风景」三类，每类 4 张；大缩略图、名称和圆形预览使用同一张图和构图位置。素材来自 Wikimedia Commons 许可记录为公有领域、CC0、CC BY 2.0 或 CC BY-SA 4.0 的图片，作者/源页面/许可/显示位置统一记录在 `public/avatars/catalog.json`，随包保留 README 和许可文本；选择器不展示作者/许可说明或相关入口。二次元人物为已公开发布的 Artbreeder 生成作品；本次生成接口不可用，未使用生成结果。
+
+运行时只读取打包的 JPG，不请求外部头像服务；未手动设置时按账号/环境稳定选择海滩或风景默认图。旧版 Thumbs ID 失效后回退默认风景，已有自定义图片不受影响。来源、署名及许可保留在随包文件中，选择器没有外链。图片保持下载原件或 Wikimedia 标准缩略版本，只以 CSS 进行界面裁切；带署名和相同方式共享要求的图片保留原许可。顶栏头像使用 1px 细边框和 2px 内留白，悬停边框提亮，菜单展开时增加轻量高亮环，按钮仍为 32×32。
+
+用户可选内置头像、选择本地 JPG/PNG/WebP、恢复默认；选择器先预览，保存后才生效，取消不改头像。自定义图片在前端检查文件签名、5 MB 上限及像素范围，居中裁切、重编码为 256×256 WebP（平台不支持时允许浏览器 PNG 回退），不保留原始文件路径、文件名或 EXIF。自定义 SVG、远程 URL 和无效图片不接受。存储失败显示错误，不伪报保存成功；关闭或切账号后不应用尚未完成的图片处理结果。
+
+头像偏好独立存于 `filter-manage:local-avatar:v1:<apiEnv>:<accountId>` 的 localStorage，跨重启保留，同账号在其他设备需分别设置。完整本机偏好不进入 `AuthAccount`/`AuthProfile`、原生 IPC、HTTP 请求、云备份快照或 ICC 上传流程；本机头像更改无需登录接口或服务端变更。退出后本机偏好保留，下次同账号登录时恢复。产品文案明确标注「仅在这台设备生效，不会上传或云端同步」。
+
+2026-11-28 分享方案另设「分享头像」：只允许内置图编号，可默认沿用本机的内置选择；本机为自定义图片时回退内置风景图。创建分享仅携带独立 `avatarId`，自定义图片、data URL 和本机路径均不发送。公开资源提前发布到 R2 `avatars/v1/`，官网和预发分享页通过固定白名单读取，客户端接收预览使用内置素材。此功能不增加账号头像同步或自定义上传，详见 [分享接口](./share.md#内置分享头像2026-11-28)。
+
+### market HTTP
+
+| 方法/路径 | JSON 参数 | 返回 |
+|---|---|---|
+| GET `/api/market/auth/profile` | 无 | `{account,providers:string[],emailVerified,hasPassword,reauthenticationRequired}` |
+| PATCH `/api/market/auth/profile` | `{displayName}` | `{account}` |
+| POST `/api/market/auth/security/send-code` | `{purpose:"email_bind"\|"password_set",email?}` | 202 `{ok:true,expiresIn}` |
+| POST `/api/market/auth/email/bind` | `{email,code,currentPassword?}` | 私有 Session，原账号不变 |
+| POST `/api/market/auth/password` | `{password,currentPassword?,code?}` | 私有 Session，原账号不变 |
+
+均要求 Bearer，会话校验先于输入解析，不接收客户端 accountId。密码账号的邮箱操作要求当前密码；GitHub 无密码账号要求原始登录在 15 分钟以内，refresh 不延长强认证时间。首次设密码需已验证绑定邮箱及 `password_set` 验证码；改密码可使用当前密码或绑定邮箱验证码。密码至少 8 个 Unicode 字符、最多 72 个 UTF-8 字节；重复确认仅前端校验。旧邮箱验证状态不猜测，新邮箱注册/绑定时记录验证时间。
+
+安全变更在一个事务内更新账号/邮箱身份、消费正确验证码、吊销其他会话并轮换当前会话，任一步骤失败整体回滚。错误验证码计数提交后返回 400；最多 5 次错误、10 分钟有效、单次消费，账号/用途/邮箱隔离且不能与注册验证码混用。收件邮箱发送冷却在不同用途之间共享 60 秒。冲突不自动合并账号。账号锁先于会话锁，邮箱登录也锁定账号后验证密码，阻止旧密码产生并发新会话。
+
+### 原生公开 IPC
+
+| 命令 | 参数 | 返回 |
+|---|---|---|
+| `auth_get_profile` | 无 | HTTP Profile 加 `apiEnv`，不含凭据 |
+| `auth_update_profile` | `{displayName,operationId}` | PublicSession，保留私有 token/expiry，只更新账号快照 |
+| `auth_send_account_code` | `{purpose,email?,operationId}` | `{ok,expiresIn}` |
+| `auth_bind_email` | `{email,code,currentPassword?,operationId}` | PublicSession，原生持久化新私有会话后发布事件 |
+| `auth_set_password` | `{password,currentPassword?,code?,operationId}` | PublicSession，原生持久化新私有会话后发布事件 |
+| `auth_cancel_account_operation` | `{operationId}` | void，只取消对应账号操作 |
+
+账号操作使用独立 account generation/operation ID，并同时校验既有登录意图、环境、账号和发起时 token；AUTH_LOCK 串行化认证网络操作。关闭、退出、账号/环境/意图变化后旧响应不能持久化或更新新 UI。安全响应的账号必须匹配发起者，必须包含轮换的新令牌；未能保存的新令牌尽力远端吊销。HTTP JSON 不跟随重定向，账号响应累计大小不超过 64KiB；公开 IPC 只返回明确的安全字段，不转发原始 JSON/token。
+
+401 清对应环境会话，400 错误密码/验证码和 403 重新认证要求不清会话。前端通过共享 authLifecycle 更新会话和顶栏显示，关闭/切表单清敏感输入，重发冷却、防双击、加载/失败/成功反馈均由真实结果驱动。重新登录成功后打开对应账号资料页，不能将新账号结果用于旧账号表单。旧服务未支持新接口时明确提示，不显示保存成功。
+
+详见 [三端交接](../handoff/account-settings-frontend.md)。本次不增加退出后的公开找回密码、账号合并、GitHub 解绑或头像上传；新接口已部署预发及线上市场服务，正式客户端仍需单独打包发布。
+
+### 预发部署与联调（2026-11-25）
+
+- 服务端快照来自 `codex/account-settings-staging` 的 `3d7c9452b0106ee97ce575b85976d8ae3bd95e05`，仅发布账号功能，不包含本地尚未上线的云同步改动。预发 market 镜像为 `sha256:2ffa0b4b2daab97b6640f8396812495c11b83089d0833ace868665c839d2caa3`，GHCR manifest 为 `sha256:2d40fba8628a51868cb46c5068afee3d4cd15087cf7dc66ce59a114d2caf93da`。
+- CI run `45428435683` 已推送 staging 与 SHA 镜像；随后 GitHub Actions 构建缓存导出返回 504，导致任务报失败、SSH rollout 被跳过。`watchtower-staging` 于 2026-11-24 23:49 完成 API/market 两容器更新，记录 `Updated=2, Failed=0`；以运行镜像与真实接口验证为部署证据，不声称 CI 全绿。
+- 58 项检查覆盖未登录五个新路由的 401、注册后邮箱验证/密码状态、Unicode 昵称保存、错误密码及验证码不改变账号、邮箱更换与密码修改、旧令牌拒绝、其他会话吊销、邮箱冲突 409，以及无密码 OAuth 夹具绑定邮箱后首次设密码并保留账号 ID/GitHub 身份。原始登录的 15 分钟安全窗口在 refresh 后仍保持。
+- 联调仅使用独立预发数据库和临时账号；验证码以受控数据库夹具注入，没有发送真实邮件，也没有完成真实 GitHub 用户授权。临时账号及级联身份/会话/安全码、注册验证码均已清理，未重置账号序列。线上 API/market 容器 ID、镜像与启动时间在验证前后保持一致，未写线上数据库。
+- 使用最新开发客户端时，在「设置 → 开发设置」选择预发；新增 Rust IPC 需要完整重启 `tauri dev`，仅刷新前端不能更新原生命令。正式客户端固定线上，本次未发布新安装包。
 
 ## 会话维护
 
@@ -120,8 +205,10 @@ POST /api/market/auth/bind-contributor  (Bearer)
 
 | 命令 | 参数 | 返回与说明 |
 |------|------|------------|
-| `auth_email_login` | `{email,password,operationId?}` | PublicSession；新 UI 提交应传独立 operationId |
-| `auth_email_register` | `{email,password,displayName,code,operationId?}` | PublicSession |
+| `auth_email_login` | `{email,password?,operationId?,rememberPassword?,useSavedPassword?}` | PublicSession；新 UI 提交应传独立 operationId |
+| `auth_email_register` | `{email,password,displayName,code,operationId?,rememberPassword?}` | PublicSession |
+| `auth_send_password_reset_code` | `{email}` | `{ok,expiresIn}`；发送找回密码验证码 |
+| `auth_reset_email_password` | `{email,code,password,operationId?,rememberPassword?}` | PublicSession；重置密码、吊销全部旧会话并自动登录 |
 | `auth_cancel_email` | `{operationId}` | 取消指定当前邮箱请求意图；不取消另一个新操作，不清理已登录凭据 |
 | `auth_get_session` | 无 | PublicSession 或 null；不重复轮换 |
 | `auth_refresh` | 无 | PublicSession；网络 mutation 串行，前端须合并重复刷新 |

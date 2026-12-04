@@ -59,7 +59,24 @@ fn show_toast(_body: &str) {}
 /// 单个绑定失败不中断其余绑定：旧版本可能存过当前解析器不认的字符串，
 /// 之前这里用 `?` 直接返回，一条坏数据就让后面所有快捷键永久失效。
 pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
-    let settings = config::get_app_settings()?;
+    let settings = match config::cleanup_orphan_bindings(app.clone()) {
+        Ok(cleaned) => {
+            if !cleaned.removed_shortcuts.is_empty() {
+                let items: Vec<String> = cleaned
+                    .removed_shortcuts
+                    .iter()
+                    .map(|b| format!("{} → {}", b.shortcut, b.config_name))
+                    .collect();
+                eprintln!(
+                    "[shortcut] 已自动清理 {} 条失效快捷键绑定：{}",
+                    items.len(),
+                    items.join("、")
+                );
+            }
+            cleaned.settings
+        }
+        Err(_) => config::get_app_settings()?,
+    };
     let existing_configs = config::list_configs().unwrap_or_default();
     let existing_names: Vec<&str> = existing_configs.iter().map(|c| c.name.as_str()).collect();
     let mut failed: Vec<String> = Vec::new();
@@ -113,21 +130,43 @@ fn register_shortcut(app: &AppHandle, binding: &ShortcutBinding) -> Result<(), S
 }
 
 /// 注销单个快捷键（失败时忽略——可能从未注册过，如启动时被跳过的孤儿绑定）
-fn unregister_shortcut(app: &AppHandle, shortcut_str: &str) {
+pub(crate) fn unregister_shortcut(app: &AppHandle, shortcut_str: &str) {
     if let Ok(shortcut) = shortcut_str.parse::<Shortcut>() {
         let _ = app.global_shortcut().unregister(shortcut);
+    }
+}
+
+/// 方案重命名后重新注册热键回调，确保回调闭包指向最新方案名
+pub(crate) fn reregister_shortcut(app: &AppHandle, binding: &ShortcutBinding) {
+    unregister_shortcut(app, &binding.shortcut);
+    if let Err(e) = register_shortcut(app, binding) {
+        eprintln!(
+            "[shortcut] 重注册 '{}' → '{}' 失败: {e}",
+            binding.shortcut, binding.config_name
+        );
     }
 }
 
 /// Tauri 命令：绑定快捷键到方案
 #[tauri::command]
 pub fn bind_shortcut(app: AppHandle, shortcut: String, config_name: String) -> Result<(), String> {
+    let shortcut = shortcut.trim().to_string();
+    if shortcut.is_empty() {
+        return Err("快捷键不能为空".into());
+    }
     config::update_app_settings(|settings, presets| {
-        if !presets.iter().any(|c| c.name == config_name) {
+        if config_name != "__default__" && !presets.iter().any(|c| c.name == config_name) {
             return Err(format!("Config '{}' not found", config_name));
         }
-        settings.shortcuts.retain(|b| b.config_name == "__default__" || presets.iter().any(|c| c.name == b.config_name));
-        if let Some(existing) = settings.shortcuts.iter().find(|b| b.shortcut == shortcut) {
+        let pruned = config::prune_orphan_bindings(settings, presets);
+        for removed in &pruned.removed_shortcuts {
+            unregister_shortcut(&app, &removed.shortcut);
+        }
+        if let Some(existing) = settings
+            .shortcuts
+            .iter()
+            .find(|b| b.shortcut.trim().eq_ignore_ascii_case(&shortcut))
+        {
             if existing.config_name != config_name {
                 return Err(format!("快捷键 '{}' 已绑定到方案 '{}'", shortcut, existing.config_name));
             }

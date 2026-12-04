@@ -1,0 +1,62 @@
+[
+  {
+    "id": "anime-summer", "name": "元气夏日", "category": "anime", "file": "anime-summer.jpg",
+    "creator": "Artbreeder", "license": "Public domain", "licenseUrl": "https://commons.wikimedia.org/wiki/File:Anime_girl_portrait.jpg#Licensing",
+    "source": "https://commons.wikimedia.org/wiki/File:Anime_girl_portrait.jpg", "position": "50% 50%"
+  },
+  {
+    "id": "anime-ink", "name": "墨发微光", "category": "anime", "file": "anime-ink.jpg",
+    "creator": "Artbreeder", "license": "Public domain", "licenseUrl": "https://commons.wikimedia.org/wiki/File:Black_long_haired_anime_girl_portrait.jpg#Licensing",
+    "source": "https://commons.wikimedia.org/wiki/File:Black_long_haired_anime_girl_portrait.jpg", "position": "50% 50%"
+  },
+  {
+    "id": "anime-peach", "name": "橘色晴天", "category": "anime", "file": "anime-peach.jpg",
+    "creator": "Artbreeder", "license": "Public domain", "licenseUrl": "https://commons.wikimedia.org/wiki/File:Orange_short_haired_anime_girl_portrait.jpg#Licensing",
+    "source": "https://commons.wikimedia.org/wiki/File:Orange_short_haired_anime_girl_portrait.jpg", "position": "50% 50%"
+  },
+  {
+    "id": "anime-jade", "name": "青瞳星语", "category": "anime", "file": "anime-jade.jpg",
+    "creator": "Watercolorheart / Artbreeder", "license": "Public domain", "licenseUrl": "https://commons.wikimedia.org/wiki/File:Anime_Girl_GAN_generated.jpg#Licensing",
+    "source": "https://commons.wikimedia.org/wiki/File:Anime_Girl_GAN_generated.jpg", "position": "50% 50%"
+  },
+  {
+    "id": "beach-waves", "name": "椰影听浪", "category": "beach", "file": "beach-waves.jpg",
+    "creator": "Brodie Vissers", "license": "CC0 1.0", "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "source": "https://commons.wikimedia.org/wiki/File:Tropical-beach.jpg", "position": "50% 50%"
+  },
+  {
+    "id": "beach-lagoon", "name": "碧海栈桥", "category": "beach", "file": "beach-lagoon.jpg",
+    "creator": "Martin Falbisoner", "license": "CC BY-SA 4.0", "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0/",
+    "source": "https://commons.wikimedia.org/wiki/File:Diamonds_Thudufushi_Beach_and_Water_Villas,_May_2017_-04.jpg", "position": "50% 50%"
+  },
+  {
+    "id": "beach-sunset", "name": "落日海岸", "category": "beach", "file": "beach-sunset.jpg",
+    "creator": "Bonnie Moreland", "license": "CC0 1.0", "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "source": "https://commons.wikimedia.org/wiki/File:Sunset,_Lone_Ranch_Beach,_Oregon.jpg", "position": "50% 50%"
+  },
+  {
+    "id": "beach-harbor", "name": "晚霞归舟", "category": "beach", "file": "beach-harbor.jpg",
+    "creator": "Wilfredor", "license": "CC0 1.0", "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "source": "https://commons.wikimedia.org/wiki/File:Juan_Griego_Sunset.jpg", "position": "50% 50%"
+  },
+  {
+    "id": "landscape-peaks", "name": "青峰云海", "category": "landscape", "file": "landscape-peaks.jpg",
+    "creator": "Le Zenits", "license": "CC BY 2.0", "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
+    "source": "https://commons.wikimedia.org/wiki/File:Nature_-_Flickr_-_Le_Zenits.jpg", "position": "40% 50%"
+  },
+  {
+    "id": "landscape-pines", "name": "黄山松风", "category": "landscape", "file": "landscape-pines.jpg",
+    "creator": "Chi King", "license": "CC BY 2.0", "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
+    "source": "https://commons.wikimedia.org/wiki/File:Huangshan,_China_(YELLOW_MOUNTAIN-LANDSCAPE)_(2409745699).jpg", "position": "50% 35%"
+  },
+  {
+    "id": "landscape-lake", "name": "雪山静湖", "category": "landscape", "file": "landscape-lake.jpg",
+    "creator": "Bonnie Moreland", "license": "CC0 1.0", "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "source": "https://commons.wikimedia.org/wiki/File:Lake_Mountain_Landscape.jpg", "position": "30% 50%"
+  },
+  {
+    "id": "landscape-ink", "name": "水墨远山", "category": "landscape", "file": "landscape-ink.jpg",
+    "creator": "石涛（朱若极） / The Metropolitan Museum of Art", "license": "CC0 1.0", "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "source": "https://commons.wikimedia.org/wiki/File:%E6%B8%85_%E7%9F%B3%E6%BF%A4_(%E6%9C%B1%E8%8B%A5%E6%A5%B5)_%E5%B1%B1%E6%B0%B4%E5%9C%96_%E6%89%87%E9%A0%81-Landscape_MET_DP153893.jpg", "position": "50% 50%"
+  }
+]

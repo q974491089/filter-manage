@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 use tauri::Emitter;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
+#[path = "account.rs"]
+pub(crate) mod account;
+
 const KEYRING_SERVICE: &str = "filter-manage";
 const LEGACY_CACHE: &str = "auth-session.json";
 const LISTEN_TIMEOUT: Duration = Duration::from_secs(300);
@@ -24,17 +27,27 @@ static LEGACY_CLEANED: AtomicBool = AtomicBool::new(false);
 struct AuthIntent {
     generation: u64,
     operation_id: Option<String>,
+    account_generation: u64,
+    account_operation_id: Option<String>,
+    cancelled_account_operations: std::collections::VecDeque<String>,
 }
 static INTENT: Mutex<AuthIntent> = Mutex::new(AuthIntent {
     generation: 0,
     operation_id: None,
+    account_generation: 0,
+    account_operation_id: None,
+    cancelled_account_operations: std::collections::VecDeque::new(),
 });
 
 fn begin_intent(operation_id: String) -> Result<u64, String> {
     let mut intent = INTENT.lock().map_err(|_| "登录状态锁不可用".to_string())?;
     intent.generation = intent.generation.wrapping_add(1);
     intent.operation_id = Some(operation_id);
-    Ok(intent.generation)
+    intent.account_operation_id = None;
+    let gen = intent.generation;
+    drop(intent);
+    crate::cloud_sync::cancel_auto_sync();
+    Ok(gen)
 }
 fn intent_generation() -> Result<u64, String> {
     INTENT
@@ -160,6 +173,116 @@ impl Scope {
         keyring::Entry::new(&self.service, &format!("auth_session:{}", self.env))
             .map_err(|_| "Windows 凭据管理器不可用，请检查当前用户登录状态".into())
     }
+    fn saved_login_entry(&self) -> Result<keyring::Entry, String> {
+        keyring::Entry::new(&self.service, &format!("saved_login:{}", self.env))
+            .map_err(|_| "Windows 凭据管理器不可用，请检查当前用户登录状态".into())
+    }
+}
+
+// Deliberately not Debug: stays strictly in Rust + Windows Credential Manager and is never uploaded or returned to JS.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedLoginRecord {
+    api_env: String,
+    email: String,
+    password: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedLoginInfo {
+    pub api_env: String,
+    pub email: String,
+    pub has_password: bool,
+}
+
+fn load_saved_login(scope: &Scope) -> Result<Option<SavedLoginRecord>, String> {
+    let bytes = match scope.saved_login_entry()?.get_secret() {
+        Ok(bytes) => bytes,
+        Err(keyring::Error::NoEntry) => return Ok(None),
+        Err(_) => return Err("读取已保存的本机登录信息失败，请检查 Windows 凭据管理器".into()),
+    };
+    let record: SavedLoginRecord = match serde_json::from_slice(&bytes) {
+        Ok(record) => record,
+        Err(_) => {
+            let _ = clear_saved_login(scope);
+            return Ok(None);
+        }
+    };
+    if record.api_env != scope.env || record.email.trim().is_empty() || record.password.is_empty() {
+        let _ = clear_saved_login(scope);
+        return Ok(None);
+    }
+    Ok(Some(record))
+}
+
+fn save_saved_login(scope: &Scope, email: &str, password: &str) -> Result<(), String> {
+    let email = email.trim();
+    if email.is_empty() || email.len() > 254 || password.is_empty() || password.len() > 256 {
+        return Err("无法保存无效的本机登录凭据".into());
+    }
+    let record = SavedLoginRecord {
+        api_env: scope.env.clone(),
+        email: email.to_string(),
+        password: password.to_string(),
+    };
+    let bytes = serde_json::to_vec(&record).map_err(|_| "无法序列化本机登录凭据".to_string())?;
+    scope
+        .saved_login_entry()?
+        .set_secret(&bytes)
+        .map_err(|_| "保存本机登录凭据失败，请检查 Windows 凭据管理器；未写入明文缓存".into())
+}
+
+fn clear_saved_login(scope: &Scope) -> Result<(), String> {
+    match scope.saved_login_entry()?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(_) => Err("清除本机登录凭据失败，请检查 Windows 凭据管理器".into()),
+    }
+}
+
+fn resolve_login_password(
+    scope: &Scope,
+    email: &str,
+    password: Option<String>,
+    use_saved_password: Option<bool>,
+) -> Result<String, String> {
+    if use_saved_password == Some(true) {
+        let saved = load_saved_login(scope)?
+            .filter(|record| record.email.trim().eq_ignore_ascii_case(email.trim()))
+            .ok_or_else(|| "本机未找到该账号的已保存密码，请重新输入密码".to_string())?;
+        return Ok(saved.password);
+    }
+    let provided = password.unwrap_or_default();
+    if provided.is_empty() {
+        return Err("请输入密码".into());
+    }
+    Ok(provided)
+}
+
+fn sync_saved_login_after_password_change(
+    scope: &Scope,
+    account_email: &str,
+    new_password: &str,
+) {
+    if account_email.trim().is_empty() || new_password.is_empty() {
+        return;
+    }
+    if let Ok(Some(saved)) = load_saved_login(scope) {
+        if saved.email.trim().eq_ignore_ascii_case(account_email.trim()) {
+            let _ = save_saved_login(scope, account_email.trim(), new_password);
+        }
+    }
+}
+
+fn sync_saved_login_after_email_change(scope: &Scope, old_email: &str, new_email: &str) {
+    if old_email.trim().is_empty() || new_email.trim().is_empty() {
+        return;
+    }
+    if let Ok(Some(saved)) = load_saved_login(scope) {
+        if saved.email.trim().eq_ignore_ascii_case(old_email.trim()) {
+            let _ = save_saved_login(scope, new_email.trim(), &saved.password);
+        }
+    }
 }
 
 fn cleanup_legacy() -> Result<(), String> {
@@ -273,6 +396,7 @@ struct SessionEvent {
     session: Option<PublicSession>,
 }
 fn emit_session(app: &tauri::AppHandle, scope: &Scope, session: Option<PublicSession>) {
+    let has_session = session.is_some();
     if app
         .emit(
             "auth://session",
@@ -284,6 +408,11 @@ fn emit_session(app: &tauri::AppHandle, scope: &Scope, session: Option<PublicSes
         .is_err()
     {
         eprintln!("[auth] failed to emit session state");
+    }
+    if has_session {
+        crate::cloud_sync::notify_session_ready();
+    } else {
+        crate::cloud_sync::cancel_auto_sync();
     }
 }
 fn emit_invalidation(app: &tauri::AppHandle, scope: &Scope, err: &str) {
@@ -320,6 +449,9 @@ async fn api_error(resp: reqwest::Response) -> String {
         .unwrap_or(default);
     match status {
         401 => format!("unauthorized:{message}"),
+        403 if body.get("error").and_then(Value::as_str) == Some("reauthentication_required") => {
+            format!("reauthentication_required:{message}")
+        }
         409 => format!("conflict:{message}"),
         _ => message.into(),
     }
@@ -365,10 +497,42 @@ async fn providers(scope: &Scope) -> Result<Vec<AuthProvider>, String> {
 pub async fn auth_get_providers() -> Result<Vec<AuthProvider>, String> {
     providers(&Scope::current()).await
 }
+fn ensure_client_login_enabled() -> Result<(), String> {
+    if crate::features::client_login_enabled() {
+        Ok(())
+    } else {
+        Err("登录功能暂未开放，请稍后再试".into())
+    }
+}
+
+pub(crate) fn current_owner_key() -> Option<String> {
+    let scope = Scope::current();
+    let session = load_stored(&scope)
+        .ok()
+        .flatten()
+        .filter(StoredSession::usable)?;
+    Some(format!("{}:{}", scope.env, session.account.id))
+}
+
 #[tauri::command]
 pub async fn auth_send_email_code(email: String) -> Result<Value, String> {
+    ensure_client_login_enabled()?;
     let scope = Scope::current();
     let response = post_json(&scope, "email/send-code", &json!({"email":email})).await?;
+    if !response.status().is_success() {
+        return Err(api_error(response).await);
+    }
+    response
+        .json()
+        .await
+        .map_err(|_| "无法解析验证码发送结果".into())
+}
+
+#[tauri::command]
+pub async fn auth_send_password_reset_code(email: String) -> Result<Value, String> {
+    ensure_client_login_enabled()?;
+    let scope = Scope::current();
+    let response = post_json(&scope, "email/reset/send-code", &json!({"email":email})).await?;
     if !response.status().is_success() {
         return Err(api_error(response).await);
     }
@@ -424,6 +588,22 @@ fn revoke_unstored_session(scope: Scope, token: String) {
     });
 }
 #[tauri::command]
+pub async fn auth_get_saved_login() -> Result<Option<SavedLoginInfo>, String> {
+    let scope = Scope::current();
+    Ok(load_saved_login(&scope)?.map(|record| SavedLoginInfo {
+        api_env: record.api_env,
+        email: record.email,
+        has_password: !record.password.is_empty(),
+    }))
+}
+
+#[tauri::command]
+pub async fn auth_clear_saved_login() -> Result<(), String> {
+    let scope = Scope::current();
+    clear_saved_login(&scope)
+}
+
+#[tauri::command]
 pub async fn auth_email_register(
     app: tauri::AppHandle,
     email: String,
@@ -431,7 +611,9 @@ pub async fn auth_email_register(
     display_name: String,
     code: String,
     operation_id: Option<String>,
+    remember_password: Option<bool>,
 ) -> Result<PublicSession, String> {
+    ensure_client_login_enabled()?;
     let scope = Scope::current();
     let generation =
         begin_intent(operation_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()))?;
@@ -439,22 +621,36 @@ pub async fn auth_email_register(
     let _guard = AUTH_LOCK.lock().await;
     cleanup_legacy()?;
     with_current_intent(&scope, generation, || Ok(()))?;
-    email_auth(
+    let public = email_auth(
         &app,
         &scope,
         "email/register",
         json!({"email":email,"password":password,"displayName":display_name,"code":code}),
         generation,
     )
-    .await
+    .await?;
+    if remember_password == Some(true) {
+        let saved_email = if !public.account.email.trim().is_empty() {
+            public.account.email.as_str()
+        } else {
+            email.as_str()
+        };
+        if let Err(err) = save_saved_login(&scope, saved_email, &password) {
+            eprintln!("[auth] failed to save local remembered login after register: {err}");
+        }
+    }
+    Ok(public)
 }
 #[tauri::command]
 pub async fn auth_email_login(
     app: tauri::AppHandle,
     email: String,
-    password: String,
+    password: Option<String>,
     operation_id: Option<String>,
+    remember_password: Option<bool>,
+    use_saved_password: Option<bool>,
 ) -> Result<PublicSession, String> {
+    ensure_client_login_enabled()?;
     let scope = Scope::current();
     let generation =
         begin_intent(operation_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()))?;
@@ -462,14 +658,78 @@ pub async fn auth_email_login(
     let _guard = AUTH_LOCK.lock().await;
     cleanup_legacy()?;
     with_current_intent(&scope, generation, || Ok(()))?;
-    email_auth(
+    let effective_password = resolve_login_password(&scope, &email, password, use_saved_password)?;
+    let public = email_auth(
         &app,
         &scope,
         "email/login",
-        json!({"email":email,"password":password}),
+        json!({"email":email,"password":effective_password}),
         generation,
     )
-    .await
+    .await?;
+    match remember_password {
+        Some(true) => {
+            let saved_email = if !public.account.email.trim().is_empty() {
+                public.account.email.as_str()
+            } else {
+                email.as_str()
+            };
+            if let Err(err) = save_saved_login(&scope, saved_email, &effective_password) {
+                eprintln!("[auth] failed to save local remembered login: {err}");
+            }
+        }
+        Some(false) => {
+            let _ = clear_saved_login(&scope);
+        }
+        None => {}
+    }
+    Ok(public)
+}
+
+#[tauri::command]
+pub async fn auth_reset_email_password(
+    app: tauri::AppHandle,
+    email: String,
+    code: String,
+    password: String,
+    operation_id: Option<String>,
+    remember_password: Option<bool>,
+) -> Result<PublicSession, String> {
+    ensure_client_login_enabled()?;
+    let scope = Scope::current();
+    let generation =
+        begin_intent(operation_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()))?;
+    cancel_any_oauth(&app)?;
+    let _guard = AUTH_LOCK.lock().await;
+    cleanup_legacy()?;
+    with_current_intent(&scope, generation, || Ok(()))?;
+    let public = email_auth(
+        &app,
+        &scope,
+        "email/reset-password",
+        json!({"email":email,"code":code,"password":password}),
+        generation,
+    )
+    .await?;
+    let saved_email = if !public.account.email.trim().is_empty() {
+        public.account.email.as_str()
+    } else {
+        email.as_str()
+    };
+    match remember_password {
+        Some(true) => {
+            if let Err(err) = save_saved_login(&scope, saved_email, &password) {
+                eprintln!("[auth] failed to save local remembered login after reset: {err}");
+            }
+        }
+        Some(false) => {
+            let _ = clear_saved_login(&scope);
+        }
+        None => {
+            sync_saved_login_after_password_change(&scope, saved_email, &password);
+        }
+    }
+    Ok(public)
 }
 
 #[tauri::command]
@@ -507,7 +767,7 @@ pub async fn auth_get_session(app: tauri::AppHandle) -> Result<Option<PublicSess
         serde_json::from_value(payload.get("account").cloned().ok_or("响应缺少账号信息")?)
             .map_err(|_| "无法解析账号信息".to_string())?;
     if stored.account.status != "ACTIVE" {
-        let err = invalidate(&scope, "账号已被禁用");
+        let err = invalidate(&scope, "账号已被禁用，请联系管理员处理");
         emit_invalidation(&app, &scope, &err);
         return Err(err);
     }
@@ -684,6 +944,11 @@ async fn market_request(
     let mut url = market_url(scope, &method, &path)?;
     let mut stored = if authenticated == Some(false) {
         None
+    } else if !crate::features::client_login_enabled() {
+        if authenticated == Some(true) {
+            return Err("登录功能暂未开放，请稍后再试".into());
+        }
+        None
     } else {
         match load_stored_strict(scope)? {
             Some(session) if session.usable() => Some(session),
@@ -801,6 +1066,10 @@ impl SyncAuthorization {
         })
     }
 
+    pub(crate) fn owner_key(&self) -> String {
+        format!("{}:{}", self.scope.env, self.account_id)
+    }
+
     pub(crate) async fn request_json<T: serde::de::DeserializeOwned>(
         &self,
         app: &tauri::AppHandle,
@@ -810,15 +1079,15 @@ impl SyncAuthorization {
     ) -> Result<T, String> {
         if !matches!(
             (method.as_str(), route),
-            ("GET", "/api/market/sync")
+            ("GET", "/api/market/sync" | "/api/market/sync/status")
                 | (
                     "POST",
-                    "/api/market/sync/prepare"
+                    "/api/market/sync/push"
                         | "/api/market/sync/commit"
-                        | "/api/market/sync/download-token"
+                        | "/api/market/sync/download-tokens"
                 )
         ) {
-            return Err("不支持的云备份地址".into());
+            return Err("不支持的云同步地址".into());
         }
         let _guard = AUTH_LOCK.lock().await;
         let token = self.with_current(|| {
@@ -880,6 +1149,8 @@ struct OAuthAttempt {
     scope: Scope,
     cancelled: AtomicBool,
     generation: u64,
+    provider: String,
+    link_owner: Option<StoredSession>,
 }
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -887,6 +1158,8 @@ struct OAuthEvent {
     attempt_id: String,
     api_env: String,
     status: &'static str,
+    provider: String,
+    purpose: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     session: Option<PublicSession>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -903,6 +1176,12 @@ fn emit_oauth(
         attempt_id: attempt.id.clone(),
         api_env: attempt.scope.env.clone(),
         status,
+        provider: attempt.provider.clone(),
+        purpose: if attempt.link_owner.is_some() {
+            "link"
+        } else {
+            "login"
+        },
         session,
         message,
     };
@@ -985,14 +1264,78 @@ fn oauth_current(attempt: &OAuthAttempt) -> bool {
 }
 #[tauri::command]
 pub async fn auth_github_start(app: tauri::AppHandle) -> Result<OAuthStart, String> {
+    start_oauth(app, "github".into(), false, None).await
+}
+
+#[tauri::command]
+pub async fn auth_oauth_start(
+    app: tauri::AppHandle,
+    provider: String,
+) -> Result<OAuthStart, String> {
+    start_oauth(app, provider, false, None).await
+}
+
+#[tauri::command]
+pub async fn auth_oauth_link_start(
+    app: tauri::AppHandle,
+    provider: String,
+    current_password: Option<String>,
+) -> Result<OAuthStart, String> {
+    start_oauth(app, provider, true, current_password).await
+}
+
+fn validate_oauth_provider(provider: &str) -> Result<(), String> {
+    if matches!(provider, "github" | "linuxdo" | "linuxsb") {
+        Ok(())
+    } else {
+        Err("暂不支持该登录方式".into())
+    }
+}
+
+fn validate_oauth_owner(attempt: &OAuthAttempt) -> Result<(), String> {
+    if let Some(owner) = &attempt.link_owner {
+        let current = load_stored_strict(&attempt.scope)?.ok_or("unauthorized:请先登录")?;
+        if !current.usable()
+            || current.account.id != owner.account.id
+            || current.token != owner.token
+        {
+            return Err("cancelled:绑定期间登录账号或会话已变化，请重新操作".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_oauth_link_result(attempt: &OAuthAttempt, session: &Session) -> Result<(), String> {
+    if attempt
+        .link_owner
+        .as_ref()
+        .is_some_and(|owner| owner.account.id != session.account.id || owner.token == session.token)
+    {
+        return Err("绑定结果与当前账号不匹配，请重新操作".into());
+    }
+    Ok(())
+}
+
+async fn start_oauth(
+    app: tauri::AppHandle,
+    provider: String,
+    linking: bool,
+    current_password: Option<String>,
+) -> Result<OAuthStart, String> {
+    ensure_client_login_enabled()?;
+    validate_oauth_provider(&provider)?;
     let scope = Scope::current();
     let generation = begin_intent(uuid::Uuid::new_v4().to_string())?;
     cancel_any_oauth(&app)?;
     let _guard = AUTH_LOCK.lock().await;
     cleanup_legacy()?;
     with_current_intent(&scope, generation, || Ok(()))?;
-    if !providers(&scope).await?.iter().any(|p| p.id == "github") {
-        return Err("GitHub 登录暂未开放".into());
+    if !providers(&scope)
+        .await?
+        .iter()
+        .any(|entry| entry.id == provider)
+    {
+        return Err("该第三方登录方式暂未开放".into());
     }
     with_current_intent(&scope, generation, || Ok(()))?;
     let listener =
@@ -1004,16 +1347,62 @@ pub async fn auth_github_start(app: tauri::AppHandle) -> Result<OAuthStart, Stri
         .local_addr()
         .map_err(|_| "无法读取登录回调端口".to_string())?
         .port();
+    let link_owner = if linking {
+        Some(with_current_intent(&scope, generation, || {
+            usable_stored(&scope)?.ok_or("unauthorized:请先登录".into())
+        })?)
+    } else {
+        None
+    };
+    let url = if let Some(owner) = &link_owner {
+        let response = client()?
+            .post(scope.auth_url(&format!("{provider}/link/start")))
+            .bearer_auth(&owner.token)
+            .json(&json!({"port":port,"currentPassword":current_password}))
+            .send()
+            .await
+            .map_err(|_| "网络请求失败，请重试")?;
+        let response = match authenticated_response(&scope, response).await {
+            Ok(response) => response,
+            Err(err) => {
+                emit_invalidation(&app, &scope, &err);
+                return Err(err);
+            }
+        };
+        let payload: Value = response.json().await.map_err(|_| "无法解析绑定授权地址")?;
+        let url = payload
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or("缺少绑定授权地址")?;
+        let parsed = reqwest::Url::parse(url).map_err(|_| "绑定授权地址无效")?;
+        if parsed.scheme() != "https"
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err("绑定授权地址无效".into());
+        }
+        url.to_string()
+    } else {
+        format!(
+            "{}?port={port}",
+            scope.auth_url(&format!("{provider}/start"))
+        )
+    };
+    with_current_intent(&scope, generation, || Ok(()))?;
     let attempt = Arc::new(OAuthAttempt {
         id: uuid::Uuid::new_v4().to_string(),
         scope,
         cancelled: AtomicBool::new(false),
         generation,
+        provider,
+        link_owner,
     });
+    validate_oauth_owner(&attempt)?;
     *OAUTH.lock().map_err(|_| "登录状态锁不可用".to_string())? = Some(attempt.clone());
     let result = OAuthStart {
         attempt_id: attempt.id.clone(),
-        url: format!("{}?port={port}", attempt.scope.auth_url("github/start")),
+        url,
     };
     std::thread::spawn(move || {
         match wait_for_ticket(
@@ -1031,7 +1420,7 @@ pub async fn auth_github_start(app: tauri::AppHandle) -> Result<OAuthStart, Stri
                 &attempt,
                 "timeout",
                 None,
-                Some("GitHub 授权等待超时，请重新登录".into()),
+                Some("第三方授权等待超时，请重新操作".into()),
             ),
             TicketResult::Cancelled => (),
             TicketResult::Error => finish_attempt(
@@ -1051,7 +1440,25 @@ async fn complete_oauth(app: tauri::AppHandle, attempt: Arc<OAuthAttempt>, ticke
         finish_attempt(&app, &attempt, "cancelled", None, None);
         return;
     }
-    let response = match post_json(&attempt.scope, "ticket", &json!({"ticket":ticket})).await {
+    if let Err(error) = validate_oauth_owner(&attempt) {
+        finish_attempt(&app, &attempt, "error", None, Some(error));
+        return;
+    }
+    let request = if let Some(owner) = &attempt.link_owner {
+        match client() {
+            Ok(client) => client
+                .post(attempt.scope.auth_url("oauth/link/complete"))
+                .bearer_auth(&owner.token)
+                .json(&json!({"ticket":ticket}))
+                .send()
+                .await
+                .map_err(|_| "网络请求失败，请重试".into()),
+            Err(error) => Err(error),
+        }
+    } else {
+        post_json(&attempt.scope, "ticket", &json!({"ticket":ticket})).await
+    };
+    let response = match request {
         Ok(response) => response,
         Err(err) => {
             finish_attempt(&app, &attempt, "error", None, Some(err));
@@ -1059,7 +1466,17 @@ async fn complete_oauth(app: tauri::AppHandle, attempt: Arc<OAuthAttempt>, ticke
         }
     };
     if !response.status().is_success() {
-        let err = api_error(response).await;
+        let err = if attempt.link_owner.is_some() {
+            match authenticated_response(&attempt.scope, response).await {
+                Ok(_) => unreachable!(),
+                Err(err) => {
+                    emit_invalidation(&app, &attempt.scope, &err);
+                    err
+                }
+            }
+        } else {
+            api_error(response).await
+        };
         finish_attempt(&app, &attempt, "error", None, Some(err));
         return;
     }
@@ -1071,22 +1488,29 @@ async fn complete_oauth(app: tauri::AppHandle, attempt: Arc<OAuthAttempt>, ticke
                 &attempt,
                 "error",
                 None,
-                Some("无法解析 GitHub 登录结果".into()),
+                Some("无法解析第三方授权结果".into()),
             );
             return;
         }
     };
     // Cancellation and secure persistence share the same short synchronous lock.
     // No std Mutex guard is held across an await.
-    let stale_token = wire.token.clone();
+    let stale_token = (valid_token(&wire.token)
+        && attempt
+            .link_owner
+            .as_ref()
+            .is_none_or(|owner| owner.token != wire.token))
+    .then(|| wire.token.clone());
     let public = with_current_intent(&attempt.scope, attempt.generation, || {
         let mut active = OAUTH.lock().map_err(|_| "登录状态锁不可用".to_string())?;
         if attempt.cancelled.load(Ordering::Acquire)
             || Scope::current().env != attempt.scope.env
             || !active.as_ref().is_some_and(|a| a.id == attempt.id)
         {
-            return Err("cancelled:GitHub 登录已取消".into());
+            return Err("cancelled:第三方授权已取消".into());
         }
+        validate_oauth_owner(&attempt)?;
+        validate_oauth_link_result(&attempt, &wire)?;
         let result = store_wire(&attempt.scope, wire);
         active.take();
         if let Ok(public) = &result {
@@ -1098,11 +1522,15 @@ async fn complete_oauth(app: tauri::AppHandle, attempt: Arc<OAuthAttempt>, ticke
     match public {
         Ok(_) => (),
         Err(err) if err.starts_with("cancelled:") => {
-            revoke_unstored_session(attempt.scope.clone(), stale_token);
+            if let Some(token) = stale_token {
+                revoke_unstored_session(attempt.scope.clone(), token);
+            }
             finish_attempt(&app, &attempt, "cancelled", None, None);
         }
         Err(err) => {
-            revoke_unstored_session(attempt.scope.clone(), stale_token);
+            if let Some(token) = stale_token {
+                revoke_unstored_session(attempt.scope.clone(), token);
+            }
             emit_oauth(&app, &attempt, "error", None, Some(err));
         }
     }
@@ -1133,9 +1561,19 @@ fn wait_for_ticket(
                     return TicketResult::Cancelled;
                 }
                 if let Some(ticket) = ticket {
-                    let page = "<html lang=\"zh-CN\"><meta charset=\"utf-8\"><title>Filter Manage 授权</title><body><h2>授权已收到</h2><p>请回到客户端查看登录结果。</p></body></html>";
+                    let page = include_str!("auth_callback.html");
                     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len()).as_bytes());
+                    let _ = stream.write_all(format!(
+                        "HTTP/1.1 200 OK\r\n\
+                         Content-Type: text/html; charset=utf-8\r\n\
+                         Content-Length: {}\r\n\
+                         Cache-Control: no-store\r\n\
+                         Referrer-Policy: no-referrer\r\n\
+                         X-Content-Type-Options: nosniff\r\n\
+                         Content-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n\
+                         Connection: close\r\n\r\n{page}",
+                        page.len()
+                    ).as_bytes());
                     return TicketResult::Ticket(ticket);
                 }
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { authErrorMessage, authLifecycle, isAuthLogoutPending, isCancelledAuthError, isUnauthorizedError, type AuthSession, type AuthSessionEvent } from "../lib/auth";
+import { createAuthInvalidationGuard } from "../lib/authLifecycle";
 import { ensureEnvReady, serverEnv, subscribeServerEnv } from "../lib/serverEnv";
 import { debugNote } from "../lib/debug";
 
@@ -14,21 +15,25 @@ interface ClientAuthOptions {
 export function useClientAuth(options: ClientAuthOptions) {
   const [session, setSession] = useState<AuthSession | null>(() => authLifecycle.current());
   const [pending, setPending] = useState(false);
-  const displayedSession = useRef(session);
+  const invalidation = useRef(createAuthInvalidationGuard<AuthSession>(session));
   const callbacks = useRef(options);
   callbacks.current = options;
 
   useEffect(() => {
-    if (!options.enabled) { setSession(null); setPending(false); return; }
+    if (!options.enabled) {
+      invalidation.current.reset();
+      if (authLifecycle.current() !== null) authLifecycle.accept(null);
+      setSession(null);
+      setPending(false);
+      return;
+    }
     let active = true;
     let restoreGeneration = 0;
     const unsubscribe = authLifecycle.subscribe((value) => {
       if (!active) return;
-      const previous = displayedSession.current;
-      displayedSession.current = value;
       setSession(value);
       setPending(authLifecycle.isMutationPending());
-      if (previous && !value && previous.apiEnv === serverEnv().apiEnv && !authLifecycle.isMutationPending() && !isAuthLogoutPending()) {
+      if (invalidation.current.observe(value, { apiEnv: serverEnv().apiEnv, pending: authLifecycle.isMutationPending(), loggingOut: isAuthLogoutPending() })) {
         callbacks.current.onInvalidated();
       }
     });

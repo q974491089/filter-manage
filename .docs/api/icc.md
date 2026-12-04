@@ -62,3 +62,10 @@ GetICMProfileW 使用实际字符缓冲，避免部分 Windows 上 NULL 大小�
 ## 最终用户验证（2026-11-15，13:56 报告）
 
 v3 用户确认方案应用与单向闪动已恢复正常。13 次方案点击，14 次跳过同一 ICC 关联，0 次关联更新；24 次保持检查未出现补写，21 次延迟回读及 162 次即时回读最大偏差均为 0，5 个过期诊断任务按代号取消，0 次颜色操作错误。WCS 缺少显式默认记录时，目标 GDI 输出查询得到系统 sRGB，按同名关联跳过重复设置。该报告覆盖标准后端问题复测，不据此认定操作系统/驱动的最终曲线写入者。
+
+
+## ICC 快捷删除（2026-12-04）
+
+- `get_icc_profiles()` 返回项新增 `is_protected: bool` 字段，标记 Windows 系统内置默认配置（`sRGB Color Space Profile.icm`、`sRGB IEC61966-2.1.icc`、`RSWOP.icm`）。
+- `delete_icc_profile({ profileName: string })`：严格校验单一合法文件名与 `.icc`/`.icm` 扩展名，禁止删除系统内置保护文件、目录或符号链接；按 `store -> icc` 锁序串行删除系统目录中的目标文件，并自动清除引用该 ICC 的本地方案（含 `__default__`）中的 `icc_profile` 字段，返回 `{ deleted_name, detached_presets }` 并触发自动云同步通知。
+- 前端 `ProfileList` 为非系统、非当前激活的 ICC 卡片提供悬停删除按钮及确认弹窗，若存在本地方案引用该 ICC 则在弹窗内明确列出受影响方案名称，删除后自动刷新 ICC 与方案列表。

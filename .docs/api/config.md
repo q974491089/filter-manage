@@ -31,7 +31,7 @@
 }
 ```
 
-**云端同步说明（2026-11-20）**：一期使用独立的账号备份 manifest，仅包含用户方案、ICC 内容清单及可选规则/快捷键，不直接上传整份 `app.json`。Rust 负责投影、文件完整性校验与合并恢复；本机默认颜色、自启、接口环境、匿名投稿身份和显示器后端不由云端覆盖。ICC 本体以 SHA256 在存储层复用。配置写入与恢复最终复核共用事务锁，恢复前保存完整本机配置备份。见 [cloud-sync.md](./cloud-sync.md)。
+**云端同步说明（2026-12-02 更新）**：使用独立的账号同步 manifest（仅包含用户方案、ICC 内容清单及可选规则/快捷键），不直接上传整份 `app.json`。`AppSettings` 新增本地专属偏好 `cloud_auto_sync`（默认 `false`）和 `cloud_sync_automation`（默认 `true`），均由 `cloud_sync_set_auto_config` 维护，且 `save_app_settings` 整包保存时自动保留原值不被覆盖。所有方案/规则/快捷键写入完成后触发 `cloud_sync::notify_local_change()` 驱动 8 秒防抖自动同步。见 [cloud-sync.md](./cloud-sync.md)。
 
 原生 `add/update/delete_process_rule`、监听开关与快捷键绑定/解绑的设置读改写统一在 `update_app_settings` 事务内完成，避免先读旧设置、等待恢复完成后再覆盖新规则。云恢复不主动重订监听或注册快捷键；可选自动化在下次软件启动时生效。
 
@@ -198,11 +198,28 @@ const settings = await invoke<AppSettings>('get_app_settings');
 
 ### `save_app_settings`
 
-保存应用设置。
+保存应用设置。写入前自动按现有方案剔除指向不存在方案的孤儿快捷键、进程规则和托盘方案（保留 `__default__`），并对快捷键去重；移除的孤儿快捷键会同步向系统注销。
 
 ```ts
 await invoke('save_app_settings', { settings });
 ```
+
+**更新于**：2026-12-01 — 写入前强制清理孤儿绑定并同步注销移除的全局热键；`delete_config` / `rename_config` 同步注销或重注册热键并触发进程监听重订
+
+### `cleanup_orphan_bindings`
+
+扫描并自动清理指向不存在方案的孤儿快捷键、进程规则和托盘方案（含重复快捷键去重），有变动时落盘、注销失效热键并刷新托盘/进程监听。供启动初始化及「设置 → 快捷键」Tab 自动检测使用。
+
+```ts
+const result = await invoke<{
+  settings: AppSettings;
+  removedShortcuts: ShortcutBinding[];
+  removedProcessRules: number;
+  removedTrayPresets: number;
+}>('cleanup_orphan_bindings');
+```
+
+**新增于**：2026-12-01
 
 ### `bind_shortcut`
 

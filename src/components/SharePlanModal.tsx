@@ -7,6 +7,9 @@ import { sha256Hex, getContributorId, getSubmissionTokens, uploadToGateway } fro
 import { checkShareIcc, ContentRejectedError, createShare, shareUrl, type ShareColor } from "../lib/share";
 import { Icon } from "./Icon";
 import { useModalAccessibility } from "../hooks/useModalAccessibility";
+import type { AuthSession } from "../lib/auth";
+import { defaultShareAvatarId, DEFAULT_SHARE_AVATAR_ID } from "../lib/shareAvatars";
+import ShareAvatarPicker from "./ShareAvatarPicker";
 
 interface ColorConfig {
   name: string;
@@ -25,6 +28,7 @@ interface SharePlanModalProps {
   open: boolean;
   /** 要分享的方案；null 表示当前未保存的编辑状态 */
   config: ColorConfig | null;
+  session?: AuthSession | null;
   onClose: () => void;
   showToast: (type: "success" | "error", text: string) => void;
   /** 分享创建成功（链接已进剪贴板）：App 把 slug 记入会话已处理集合，
@@ -51,6 +55,7 @@ const textareaClass =
 export default function SharePlanModal({
   open,
   config,
+  session = null,
   onClose,
   showToast,
   onShared,
@@ -58,6 +63,7 @@ export default function SharePlanModal({
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [nickname, setNickname] = useState("");
+  const [avatarId, setAvatarId] = useState(DEFAULT_SHARE_AVATAR_ID);
   const [previewScene, setPreviewScene] = useState<BuiltinSceneId>(DEFAULT_PREVIEW_SCENE);
   const [iccState, setIccState] = useState<IccState>("none");
   const [iccNote, setIccNote] = useState("");
@@ -78,6 +84,7 @@ export default function SharePlanModal({
     setTitle(config.name);
     setDescription("");
     setNickname("");
+    setAvatarId(defaultShareAvatarId(session));
     setPreviewScene(DEFAULT_PREVIEW_SCENE);
     setIccState(hasIcc ? "checking" : "none");
     setIccNote("");
@@ -86,7 +93,7 @@ export default function SharePlanModal({
     setStage("");
     setSubmitting(false);
     setFieldError(null);
-  }, [open, config, hasIcc]);
+  }, [open, config, hasIcc, session?.account.id, session?.apiEnv]);
 
   const nicknameRef = useRef("");
   nicknameRef.current = nickname;
@@ -215,6 +222,7 @@ export default function SharePlanModal({
         previewScene,
         contributorId,
         contributorName: nickname.trim(),
+        avatarId,
       });
       const url = shareUrl(result.slug);
       try {
@@ -394,6 +402,8 @@ export default function SharePlanModal({
               {fieldError?.field === "nickname" ? (
                 <p role="alert" className="text-[11px] leading-relaxed text-error">{fieldError.message}</p>
               ) : null}
+
+              <ShareAvatarPicker value={avatarId} onChange={setAvatarId} disabled={submitting} />
 
               {/* 说明 */}
               <div>

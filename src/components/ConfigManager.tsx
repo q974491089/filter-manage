@@ -167,10 +167,24 @@ function ConfigManager({
     if (!settings || !editingConfig) return;
 
     try {
-      // 如果名称改变了，需要重命名配置
+      // 如果名称改变了，需要重命名配置并同步更新前端设置里的方案名引用，
+      // 避免后续 save_app_settings 用旧方案名把刚迁移好的快捷键/进程规则覆写成孤儿绑定。
+      let nextSettings = settings;
       if (editName !== editingConfig) {
         debugNote(`重命名方案「${editingConfig}」→「${editName}」`);
         await invoke("rename_config", { oldName: editingConfig, newName: editName });
+        nextSettings = {
+          ...settings,
+          shortcuts: settings.shortcuts.map((s) =>
+            s.config_name === editingConfig ? { ...s, config_name: editName } : s,
+          ),
+          process_rules: settings.process_rules.map((r) =>
+            r.config_name === editingConfig ? { ...r, config_name: editName } : r,
+          ),
+          tray_presets: settings.tray_presets.map((name) =>
+            name === editingConfig ? editName : name,
+          ),
+        };
       }
       debugNote(`保存方案设置「${editName}」`);
 
@@ -185,7 +199,8 @@ function ConfigManager({
       });
 
       // 保存设置
-      await invoke("save_app_settings", { settings });
+      await invoke("save_app_settings", { settings: nextSettings });
+      setSettings(nextSettings);
       showToast("success", "设置已保存");
       setShowEditModal(false);
       onConfigsChange();
@@ -248,9 +263,8 @@ function ConfigManager({
     try {
       debugNote(`绑定快捷键「${shortcut}」→ 方案「${editingConfig}」`);
       await invoke("bind_shortcut", { shortcut, configName: editingConfig });
-      const newShortcuts = settings.shortcuts.filter(s => s.config_name !== editingConfig);
-      newShortcuts.push({ shortcut, config_name: editingConfig });
-      setSettings({ ...settings, shortcuts: newShortcuts });
+      const latest = await invoke<AppSettings>("get_app_settings");
+      setSettings(latest);
       showToast("success", "快捷键已绑定");
     } catch (err) {
       console.error("Failed to bind shortcut:", err);
@@ -264,8 +278,8 @@ function ConfigManager({
     try {
       debugNote(`清除快捷键（方案「${editingConfig}」）`);
       await invoke("unbind_shortcut", { configName: editingConfig });
-      const newShortcuts = settings.shortcuts.filter(s => s.config_name !== editingConfig);
-      setSettings({ ...settings, shortcuts: newShortcuts });
+      const latest = await invoke<AppSettings>("get_app_settings");
+      setSettings(latest);
       showToast("success", "快捷键已清除");
     } catch (err) {
       console.error("Failed to unbind shortcut:", err);

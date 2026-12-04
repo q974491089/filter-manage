@@ -1,7 +1,10 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { invoke } from "../lib/ipc";
+import type { AuthSession } from "../lib/auth";
 import { initServerEnv, serverEnv, switchApiEnv } from "../lib/serverEnv";
 import type { ApiEnv, RuntimeEnv } from "../lib/serverEnv";
+import { useCloudSync } from "../hooks/useCloudSync";
+import { CloudSyncActions, CloudSyncPanel } from "./CloudSyncPanel";
 import ShortcutInput from "./ShortcutInput";
 import Toggle from "./Toggle";
 import TextSwitch from "./TextSwitch";
@@ -56,8 +59,12 @@ interface DisplayMonitorInfo {
   is_primary: boolean;
 }
 
+export type SettingsTab = "general" | "shortcuts" | "display" | "process" | "cloud" | "dev";
+
 interface SettingsModalProps {
   open: boolean;
+  activeTab: SettingsTab;
+  onTabChange: (tab: SettingsTab) => void;
   onClose: () => void;
   configs: ColorConfig[];
   showToast: (type: "success" | "error", text: string) => void;
@@ -71,15 +78,21 @@ interface SettingsModalProps {
   onShowAbout: () => void;
   /** 接口环境切换成功后回调（重新拉取功能开关等即环境数据） */
   onApiEnvChanged?: () => void;
+  /** 云同步功能开关与账号状态 */
+  cloudSyncEnabled: boolean;
+  session: AuthSession | null;
+  authPending: boolean;
+  onOpenLogin: () => void;
+  onCloudRestored: (isCurrent: () => boolean) => void | Promise<void>;
 }
-
-type SettingsTab = "general" | "shortcuts" | "display" | "process" | "dev";
 
 const NAV_ITEMS: { id: SettingsTab; icon: string; label: string }[] = [
   { id: "general", icon: "settings", label: "常规设置" },
   { id: "shortcuts", icon: "keyboard", label: "快捷键" },
   { id: "display", icon: "monitor", label: "显示设置" },
   { id: "process", icon: "terminal", label: "进程监听" },
+  // 云同步按功能开关渲染（见侧栏过滤）
+  { id: "cloud", icon: "cloud", label: "云同步" },
   // 开发设置只在开发构建渲染（见侧栏过滤），正式版不出现
   { id: "dev", icon: "code", label: "开发设置" },
 ];
@@ -143,6 +156,8 @@ function renderConfigIcon(config: { name: string; icon?: string }) {
 
 function SettingsModal({
   open,
+  activeTab,
+  onTabChange,
   onClose,
   configs,
   showToast,
@@ -153,8 +168,12 @@ function SettingsModal({
   onRenameMonitor,
   onShowAbout,
   onApiEnvChanged,
+  cloudSyncEnabled,
+  session,
+  authPending,
+  onOpenLogin,
+  onCloudRestored,
 }: SettingsModalProps) {
-  const [activeTab, setActiveTab] = useState<SettingsTab>("general");
   /** 显示器命名的本地草稿（失焦/回车才提交到父级），键同 monitorNames */
   const [nameDrafts, setNameDrafts] = useState<Record<string, string>>({});
   const [settings, setSettings] = useState<AppSettings>({
@@ -178,9 +197,106 @@ function SettingsModal({
   const [runtimeEnv, setRuntimeEnv] = useState<RuntimeEnv>(() => serverEnv());
   const [switchingEnv, setSwitchingEnv] = useState(false);
 
+  const effectiveTab: SettingsTab =
+    (activeTab === "cloud" && !cloudSyncEnabled) || (activeTab === "dev" && !runtimeEnv.isDev)
+      ? "general"
+      : activeTab;
+
   useEffect(() => {
-    if (open) loadSettings();
-  }, [open]);
+    if (open && effectiveTab !== activeTab) {
+      onTabChange(effectiveTab);
+    }
+  }, [open, effectiveTab, activeTab, onTabChange]);
+
+  const cloudSyncActive =
+    open && effectiveTab === "cloud" && cloudSyncEnabled && Boolean(session) && !authPending;
+
+  const handleCloudRestored = useCallback(
+    async (isCurrent: () => boolean) => {
+      await onCloudRestored(isCurrent);
+      if (!isCurrent()) return;
+      try {
+        const refreshed = await invoke<AppSettings>("get_app_settings");
+        if (isCurrent()) setSettings(refreshed);
+      } catch (err) {
+        console.error("Failed to refresh settings after cloud restore:", err);
+      }
+    },
+    [onCloudRestored],
+  );
+
+  const {
+    state: cloudSyncState,
+    controller: cloudSyncController,
+    autoState: cloudAutoState,
+    autoBusy: cloudAutoBusy,
+    alignmentNotice: cloudAlignmentNotice,
+    setAutoEnabled: setCloudAutoEnabled,
+    setIncludeAutomation: setCloudIncludeAutomation,
+  } = useCloudSync({
+    open: cloudSyncActive,
+    enabled: cloudSyncEnabled,
+    onRestored: handleCloudRestored,
+  });
+  const cloudSyncBusy = cloudSyncState.busy || cloudAutoBusy;
+
+  const formatShortcutDisplay = (shortcut: string) =>
+    shortcut.replace(/CommandOrControl/g, "Ctrl").replace(/Control/g, "Ctrl");
+
+  const runOrphanCleanup = async (isActive: () => boolean): Promise<boolean> => {
+    try {
+      const cleaned = await invoke<{
+        settings: AppSettings;
+        removedShortcuts: ShortcutBinding[];
+        removedProcessRules: number;
+        removedTrayPresets: number;
+      }>("cleanup_orphan_bindings");
+      if (!isActive()) return false;
+      setSettings(cleaned.settings);
+      if (cleaned.removedShortcuts.length > 0) {
+        const labels = cleaned.removedShortcuts
+          .map((item) => formatShortcutDisplay(item.shortcut))
+          .join("、");
+        showToast(
+          "success",
+          `已自动清理 ${cleaned.removedShortcuts.length} 条失效快捷键绑定（${labels}）`,
+        );
+      }
+      return (
+        cleaned.removedShortcuts.length > 0 ||
+        cleaned.removedProcessRules > 0 ||
+        cleaned.removedTrayPresets > 0
+      );
+    } catch (err) {
+      console.error("Failed to cleanup orphan bindings:", err);
+      if (!isActive()) return false;
+      try {
+        const result = await invoke<AppSettings>("get_app_settings");
+        if (isActive()) setSettings(result);
+      } catch (fallbackErr) {
+        console.error("Fallback get_app_settings failed:", fallbackErr);
+      }
+      return false;
+    }
+  };
+
+  const loadSettings = async () => {
+    await runOrphanCleanup(() => true);
+  };
+
+  useEffect(() => {
+    if (!open || cloudSyncBusy) return;
+    let active = true;
+    // 打开设置及切换页签时自动检测并清理孤儿绑定，防止失效绑定占用热键或阻塞云同步
+    void runOrphanCleanup(() => active).then((cleanedAny) => {
+      if (active && cleanedAny && effectiveTab === "cloud" && cloudSyncActive) {
+        void cloudSyncController.refresh();
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [open, effectiveTab]);
 
   // 每次打开设置时刷新运行时环境（isDev / 当前接口环境 / 生效地址）
   useEffect(() => {
@@ -204,23 +320,6 @@ function SettingsModal({
       showToast("error", err instanceof Error ? err.message : String(err));
     } finally {
       setSwitchingEnv(false);
-    }
-  };
-
-  const loadSettings = async () => {
-    try {
-      const result = await invoke<AppSettings>("get_app_settings");
-      // 清理已删除的托盘方案名（脏数据）
-      const validPresets = result.tray_presets.filter(name => configs.some(c => c.name === name));
-      if (validPresets.length !== result.tray_presets.length) {
-        const cleaned = { ...result, tray_presets: validPresets };
-        setSettings(cleaned);
-        await invoke("save_app_settings", { settings: cleaned });
-      } else {
-        setSettings(result);
-      }
-    } catch (err) {
-      console.error("Failed to load settings:", err);
     }
   };
 
@@ -278,19 +377,16 @@ function SettingsModal({
   const handleShortcutChange = async (configName: string, shortcut: string) => {
     try {
       await invoke("bind_shortcut", { shortcut, configName });
-      const newShortcuts = settings.shortcuts.filter(s => s.config_name !== configName);
-      newShortcuts.push({ shortcut, config_name: configName });
-      saveSettings({ ...settings, shortcuts: newShortcuts });
-      // 格式化快捷键显示
-      const displayShortcut = shortcut.replace(/CommandOrControl/g, "Ctrl").replace(/Control/g, "Ctrl");
+      // bind_shortcut 已在后端原子持久化并剔除孤儿绑定，直接同步后端最新设置，
+      // 避免拿前端过期 settings 再次整包 save_app_settings 把旧孤儿写回磁盘。
+      const latest = await invoke<AppSettings>("get_app_settings");
+      setSettings(latest);
+      const displayShortcut = formatShortcutDisplay(shortcut);
       showToast("success", `已绑定快捷键: ${displayShortcut}`);
     } catch (err) {
       console.error("Failed to bind shortcut:", err);
       // 处理 __default__ 的显示名称
-      const errMsg = String(err)
-        .replace(/__default__/g, "恢复默认设置")
-        .replace(/CommandOrControl/g, "Ctrl")
-        .replace(/Control/g, "Ctrl");
+      const errMsg = formatShortcutDisplay(String(err)).replace(/__default__/g, "恢复默认设置");
       showToast("error", `绑定失败: ${errMsg}`);
     }
   };
@@ -298,8 +394,8 @@ function SettingsModal({
   const handleShortcutClear = async (configName: string) => {
     try {
       await invoke("unbind_shortcut", { configName });
-      const newShortcuts = settings.shortcuts.filter(s => s.config_name !== configName);
-      saveSettings({ ...settings, shortcuts: newShortcuts });
+      const latest = await invoke<AppSettings>("get_app_settings");
+      setSettings(latest);
       showToast("success", "已清除快捷键");
     } catch (err) {
       console.error("Failed to unbind shortcut:", err);
@@ -437,7 +533,9 @@ function SettingsModal({
       {/* Backdrop */}
       <div
         className="fixed inset-0 bg-black/60 backdrop-blur-md transition-opacity duration-300"
-        onClick={onClose}
+        onClick={() => {
+          if (!cloudSyncBusy) onClose();
+        }}
       />
 
       {/* Modal Container - 900x650 glass panel */}
@@ -447,19 +545,27 @@ function SettingsModal({
       >
         {/* Sidebar */}
         <div className="w-64 bg-surface-container-low/50 border-r border-outline-variant/20 flex flex-col gap-2 p-6">
-          {NAV_ITEMS.filter((item) => item.id !== "dev" || runtimeEnv.isDev).map((item) => (
+          {NAV_ITEMS.filter((item) => {
+            if (item.id === "cloud") return cloudSyncEnabled;
+            if (item.id === "dev") return runtimeEnv.isDev;
+            return true;
+          }).map((item) => (
             <button
               key={item.id}
-              onClick={() => setActiveTab(item.id)}
-              className={`flex items-center gap-3 p-3 rounded-lg transition-all duration-200 font-title-sm text-title-sm active:scale-95 ${
-                activeTab === item.id
+              data-name={`settings-tab-${item.id}`}
+              disabled={cloudSyncBusy && item.id !== effectiveTab}
+              onClick={() => {
+                if (!cloudSyncBusy) onTabChange(item.id);
+              }}
+              className={`flex items-center gap-3 p-3 rounded-lg transition-all duration-200 font-title-sm text-title-sm active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed ${
+                effectiveTab === item.id
                   ? "bg-primary/15 text-primary"
                   : "text-on-surface-variant hover:bg-surface-variant/40 hover:text-on-surface"
               }`}
             >
               <Icon
                 name={item.icon}
-                filled={activeTab === item.id}
+                filled={effectiveTab === item.id}
               />
               <span>{item.label}</span>
             </button>
@@ -467,8 +573,11 @@ function SettingsModal({
 
           {/* 关于应用 - pushed to bottom */}
           <button
-            onClick={onShowAbout}
-            className="flex items-center gap-3 p-3 rounded-lg transition-all duration-200 font-title-sm text-title-sm active:scale-95 mt-auto text-on-surface-variant hover:bg-surface-variant/40 hover:text-on-surface"
+            disabled={cloudSyncBusy}
+            onClick={() => {
+              if (!cloudSyncBusy) onShowAbout();
+            }}
+            className="flex items-center gap-3 p-3 rounded-lg transition-all duration-200 font-title-sm text-title-sm active:scale-95 mt-auto text-on-surface-variant hover:bg-surface-variant/40 hover:text-on-surface disabled:opacity-40 disabled:cursor-not-allowed"
           >
             <Icon name="info" />
             <span>关于应用</span>
@@ -481,23 +590,29 @@ function SettingsModal({
           <div className="flex justify-between items-start px-12 pt-12 pb-6 shrink-0 border-b border-outline-variant/20">
             <div>
               <h2 className="font-headline-md text-headline-md font-bold mb-1">
-                {activeTab === "general" && "常规设置"}
-                {activeTab === "shortcuts" && "快捷键绑定"}
-                {activeTab === "display" && "显示设置"}
-                {activeTab === "process" && "进程监听"}
-                {activeTab === "dev" && "开发设置"}
+                {effectiveTab === "general" && "常规设置"}
+                {effectiveTab === "shortcuts" && "快捷键绑定"}
+                {effectiveTab === "display" && "显示设置"}
+                {effectiveTab === "process" && "进程监听"}
+                {effectiveTab === "cloud" && "云同步"}
+                {effectiveTab === "dev" && "开发设置"}
               </h2>
               <p className="font-body-md text-body-md text-on-surface-variant">
-                {activeTab === "general" && "管理 Filter Manage 的核心运行行为"}
-                {activeTab === "shortcuts" && "为每个颜色方案绑定全局快捷键"}
-                {activeTab === "display" && "管理显示器命名与托盘展示的方案"}
-                {activeTab === "process" && "根据运行中的进程自动切换配色方案"}
-                {activeTab === "dev" && "接口环境等开发者选项，仅开发构建可见"}
+                {effectiveTab === "general" && "管理 Filter Manage 的核心运行行为"}
+                {effectiveTab === "shortcuts" && "为每个颜色方案绑定全局快捷键"}
+                {effectiveTab === "display" && "管理显示器命名与托盘展示的方案"}
+                {effectiveTab === "process" && "根据运行中的进程自动切换配色方案"}
+                {effectiveTab === "cloud" && "将你的配色方案、ICC 文件与自动化规则保存到云端，换机重装随时恢复"}
+                {effectiveTab === "dev" && "接口环境等开发者选项，仅开发构建可见"}
               </p>
             </div>
             <button
-              onClick={onClose}
-              className="w-8 h-8 flex items-center justify-center rounded-full text-on-surface-variant hover:text-on-surface transition-colors duration-200 hover:bg-surface-variant/40 active:scale-90"
+              disabled={cloudSyncBusy}
+              title={cloudSyncBusy ? "同步进行中，请稍候" : "关闭设置"}
+              onClick={() => {
+                if (!cloudSyncBusy) onClose();
+              }}
+              className="w-8 h-8 flex items-center justify-center rounded-full text-on-surface-variant hover:text-on-surface transition-colors duration-200 hover:bg-surface-variant/40 active:scale-90 disabled:opacity-40 disabled:cursor-not-allowed"
             >
                 <Icon name="close" className="text-[20px]" />
             </button>
@@ -508,7 +623,7 @@ function SettingsModal({
             <div className="animate-[slide-fade-up_0.3s_cubic-bezier(0.16,1,0.3,1)_forwards]">
 
             {/* ===== 常规设置 ===== */}
-            {activeTab === "general" && (
+            {effectiveTab === "general" && (
               <div className="space-y-6">
                 {/* 界面外观 - Theme Switcher */}
                 <div className="space-y-4">
@@ -666,7 +781,7 @@ function SettingsModal({
             )}
 
             {/* ===== 快捷键 ===== */}
-            {activeTab === "shortcuts" && (
+            {effectiveTab === "shortcuts" && (
               <div className="space-y-6">
                 {/* 恢复默认快捷键 */}
                 <div className="space-y-3">
@@ -733,7 +848,7 @@ function SettingsModal({
             )}
 
             {/* ===== 显示设置 ===== */}
-            {activeTab === "display" && (
+            {effectiveTab === "display" && (
               <div className="space-y-6">
                 {/* 显示器命名 */}
                 <div className="space-y-3">
@@ -839,7 +954,7 @@ function SettingsModal({
             )}
 
             {/* ===== 进程监听 ===== */}
-            {activeTab === "process" && (
+            {effectiveTab === "process" && (
               <div className="space-y-6">
                 {/* 总开关 */}
                 <div className="flex items-center justify-between">
@@ -993,8 +1108,24 @@ function SettingsModal({
               </div>
             )}
 
+            {/* ===== 云同步 ===== */}
+            {effectiveTab === "cloud" && cloudSyncEnabled && (
+              <CloudSyncPanel
+                session={session}
+                authPending={authPending}
+                state={cloudSyncState}
+                controller={cloudSyncController}
+                autoState={cloudAutoState}
+                autoBusy={cloudAutoBusy}
+                alignmentNotice={cloudAlignmentNotice}
+                onToggleAutoSync={(checked) => void setCloudAutoEnabled(checked)}
+                onToggleIncludeAutomation={(checked) => void setCloudIncludeAutomation(checked)}
+                onOpenLogin={onOpenLogin}
+              />
+            )}
+
             {/* ===== 开发设置（仅开发构建显示此页签） ===== */}
-            {activeTab === "dev" && runtimeEnv.isDev && (
+            {effectiveTab === "dev" && runtimeEnv.isDev && (
               <div className="space-y-6">
                 <div className="flex items-center justify-between gap-6 p-5 bg-surface-container-high/60 rounded-xl border border-outline-variant/20 transition-all duration-300 hover:bg-surface-container-high/80">
                   <div className="flex-1 min-w-0 space-y-1 text-left">
@@ -1036,6 +1167,15 @@ function SettingsModal({
             )}
             </div>
           </div>
+
+          {effectiveTab === "cloud" && cloudSyncEnabled && session && !authPending ? (
+            <CloudSyncActions
+              state={cloudSyncState}
+              controller={cloudSyncController}
+              autoState={cloudAutoState}
+              autoBusy={cloudAutoBusy}
+            />
+          ) : null}
         </div>
       </div>
 

@@ -40,6 +40,21 @@ Supports **dark mode** (default) and **light mode** via CSS custom properties. T
 | on-primary-container | #00285d | #002658 | Text on primary container |
 | inverse-primary | #005ac2 | #adc6ff | Inverse primary |
 
+### Browser Authorization Pages
+
+Browser authorization pages use the web brand shared with **Filter Manage Admin** and the public share panels. The reference is `filter-manage-admin/config/defaultSettings.ts` and `src/global.less` for the violet accent and light surfaces, and `docs/public/share-landing.css` for the share card treatment and dark surfaces.
+
+| Token | Light | Dark |
+|-------|-------|------|
+| Primary | `#7c3aed` (admin brand violet) | `#a78bfa` (violet for dark surfaces) |
+| On primary | `#ffffff` | `#202127` |
+| Background | `#f6f5fa` | `#1b1b1f` |
+| Card | `#ffffff` | `#202127` |
+| Text | `#1e1b2e` | `#dfdfd6` |
+| Secondary text | `#6b6680` | `#98989f` |
+
+Use the same primary for the confirmation icon, button, and focus ring. Share panels provide the subtle violet wash, 18px card radius (14px on narrow screens), fine border, and restrained shadow. Browser authorization pages follow this web palette when desktop theme values differ. Keep assets embedded so the local callback works offline.
+
 ### Secondary
 
 | Token | Dark | Light | Usage |

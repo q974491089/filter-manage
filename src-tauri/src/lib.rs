@@ -79,6 +79,7 @@ fn get_pending_share_url(state: tauri::State<PendingShareUrl>) -> Option<String>
 /// `RunEvent::Exit` 会走到这里；安装更新后主动 `process::exit` 的那条路径
 /// 也必须显式调用，否则这些清理全被跳过。
 pub(crate) fn shutdown_runtime(app: &tauri::AppHandle) {
+    cloud_sync::cancel_auto_sync();
     process_watcher::stop_watcher();
     foreground_watch::shutdown();
     color_backend::shutdown();
@@ -194,6 +195,9 @@ pub fn run() {
             // 恢复调度的前台事件源；注册失败只记日志，不影响原有监听
             foreground_watch::start();
 
+            // 云同步后台防抖调度初始化（仅在用户开启自动云同步后生效）
+            cloud_sync::init(handle.clone());
+
             // 启动来源：带 --silent（开机自启）→ 保持隐藏仅进托盘；否则显示主窗口。
             // 主窗口在 tauri.conf.json 中初始 visible:false，避免非静默启动时的窗口闪现。
             let silent = std::env::args().any(|a| a == admin::SILENT_ARG);
@@ -240,6 +244,7 @@ pub fn run() {
             icc::apply_preset_resolution,
             icc::restore_default_icc_profile,
             icc::import_icc_profile,
+            icc::delete_icc_profile,
             icc::import_market_icc,
             icc::read_icc_file,
             icc::import_shared_icc,
@@ -277,6 +282,7 @@ pub fn run() {
             config::overwrite_default_config,
             config::get_app_settings,
             config::save_app_settings,
+            config::cleanup_orphan_bindings,
             config::get_or_create_contributor_id,
             // Tray
             tray::refresh_tray_menu,
@@ -318,7 +324,13 @@ pub fn run() {
             auth::auth_send_email_code,
             auth::auth_email_register,
             auth::auth_email_login,
+            auth::auth_send_password_reset_code,
+            auth::auth_reset_email_password,
+            auth::auth_get_saved_login,
+            auth::auth_clear_saved_login,
             auth::auth_github_start,
+            auth::auth_oauth_start,
+            auth::auth_oauth_link_start,
             auth::auth_cancel_oauth,
             auth::auth_cancel_email,
             auth::auth_market_request,
@@ -326,10 +338,19 @@ pub fn run() {
             auth::auth_refresh,
             auth::auth_logout,
             auth::auth_bind_contributor,
+            auth::account::auth_get_profile,
+            auth::account::auth_update_profile,
+            auth::account::auth_send_account_code,
+            auth::account::auth_bind_email,
+            auth::account::auth_set_password,
+            auth::account::auth_cancel_account_operation,
             cloud_sync::cloud_sync_preview,
             cloud_sync::cloud_sync_status,
             cloud_sync::cloud_sync_upload,
             cloud_sync::cloud_sync_restore,
+            cloud_sync::cloud_sync_get_auto_state,
+            cloud_sync::cloud_sync_set_auto_config,
+            cloud_sync::cloud_sync_check_remote,
             // Debug recorder（左上角图标连点 10 次 → 授权 → 记录 → 桌面报告）
             debug_recorder::debug_start,
             debug_recorder::debug_stop,

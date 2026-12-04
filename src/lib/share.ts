@@ -1,4 +1,5 @@
 import { serverEnv } from "./serverEnv";
+import { sharedAvatar } from "./shareAvatars";
 
 /**
  * 方案分享接口（market 服务 :9879 的 /api/market/shares*）。
@@ -34,6 +35,7 @@ export interface PublicShare {
   /** 发送方选的内置预览场景 id；旧数据/未部署的服务端没有该字段。 */
   previewScene?: string;
   contributorName: string;
+  avatarId?: string;
   importCount: number;
   createdAt: string;
 }
@@ -48,6 +50,7 @@ export interface CreateSharePayload {
   previewScene: string;
   contributorId: string;
   contributorName: string;
+  avatarId?: string;
 }
 
 const base = () => serverEnv().marketApiBase;
@@ -80,10 +83,23 @@ export class ContentRejectedError extends Error {
 export async function createShare(
   payload: CreateSharePayload,
 ): Promise<{ slug: string; item: PublicShare }> {
+  const avatarId = payload.avatarId ?? "";
+  if (avatarId !== "" && !sharedAvatar(avatarId)) throw new Error("请选择内置分享头像");
   const res = await fetch(`${base()}/api/market/shares`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({
+      title: payload.title,
+      description: payload.description,
+      color: payload.color,
+      resolution: payload.resolution,
+      iccSha256: payload.iccSha256,
+      iccName: payload.iccName,
+      previewScene: payload.previewScene,
+      contributorId: payload.contributorId,
+      contributorName: payload.contributorName,
+      avatarId,
+    }),
   });
   const data = await res.json().catch(() => null);
   if (!res.ok) {

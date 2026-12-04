@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { AuthSession } from "../lib/auth";
 import { Icon } from "./Icon";
+import AccountAvatar from "./AccountAvatar";
 
 interface AccountMenuProps {
   session: AuthSession | null;
@@ -15,7 +16,7 @@ interface AccountMenuProps {
 
 const menuItemClass = "flex w-full items-center gap-sm px-md py-sm text-left text-body-md text-on-surface hover:bg-surface-container-high disabled:opacity-40 focus-visible:bg-surface-container-high focus-visible:outline-none";
 
-/** Account menu for login, profile and cloud backup actions. */
+/** Account menu for login, profile and cloud sync actions. */
 export default function AccountMenu({ session, loginEnabled, cloudSyncEnabled, authPending, onOpenLogin, onOpenMyInfo, onOpenCloudSync, onLogout }: AccountMenuProps) {
   const [open, setOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -25,6 +26,10 @@ export default function AccountMenu({ session, loginEnabled, cloudSyncEnabled, a
   const choose = (action: () => void) => { close(); action(); };
   useEffect(() => { if (open) menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus(); }, [open]);
   useEffect(() => { setOpen(false); }, [session?.account.id, session?.apiEnv, loginEnabled, cloudSyncEnabled]);
+
+  if (!loginEnabled && !session && !cloudSyncEnabled) {
+    return null;
+  }
 
   return (
     <div data-component="AccountMenu" data-name="account-menu" className="relative" onKeyDown={(event) => {
@@ -45,9 +50,9 @@ export default function AccountMenu({ session, loginEnabled, cloudSyncEnabled, a
         title={session ? `已登录：${displayName}` : "账号"}
         onClick={() => setOpen(!open)}
         onKeyDown={(event) => { if (!open && ["ArrowDown", "ArrowUp"].includes(event.key)) { event.preventDefault(); setOpen(true); } }}
-        className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${session ? "bg-primary/10 text-primary hover:bg-primary/20" : "bg-surface-variant/60 text-on-surface-variant hover:bg-surface-variant hover:text-on-surface"}`}
+        className={`flex h-8 w-8 items-center justify-center rounded-full border p-0.5 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${session ? `text-primary ${open ? "border-primary/70 bg-primary/10 ring-2 ring-primary/15" : "border-outline-variant/70 bg-surface-container-high hover:border-primary/70 hover:bg-primary/10"}` : "border-transparent bg-surface-variant/60 text-on-surface-variant hover:bg-surface-variant hover:text-on-surface"}`}
       >
-        {session ? <span className="text-label-md font-medium">{displayName.charAt(0).toUpperCase()}</span> : <Icon name="person" className="text-[20px]" />}
+        {session ? <AccountAvatar session={session} className="h-full w-full text-label-md" /> : <Icon name="person" className="text-[20px]" />}
       </button>
       {open ? (
         <>
@@ -57,7 +62,7 @@ export default function AccountMenu({ session, loginEnabled, cloudSyncEnabled, a
             <div className="py-xs">
               {loginEnabled && !session ? <button role="menuitem" disabled={authPending} className={menuItemClass} onClick={() => choose(onOpenLogin)}><Icon name="person" className="text-[18px] text-on-surface-variant" />登录 / 注册</button> : null}
               {session ? <button role="menuitem" className={menuItemClass} onClick={() => choose(onOpenMyInfo)}><Icon name="person" className="text-[18px] text-on-surface-variant" />我的信息</button> : null}
-              {cloudSyncEnabled ? <button role="menuitem" disabled={authPending} className={menuItemClass} onClick={() => choose(onOpenCloudSync)}><Icon name="cloud" className="text-[18px] text-on-surface-variant" />云端备份</button> : null}
+              {cloudSyncEnabled ? <button role="menuitem" disabled={authPending} className={menuItemClass} onClick={() => choose(onOpenCloudSync)}><Icon name="cloud" className="text-[18px] text-on-surface-variant" />云同步</button> : null}
               {session ? <button role="menuitem" disabled={authPending} className={menuItemClass} onClick={() => choose(onLogout)}><Icon name="logout" className="text-[18px] text-on-surface-variant" />退出登录</button> : null}
             </div>
           </div>

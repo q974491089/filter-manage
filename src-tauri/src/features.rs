@@ -45,6 +45,8 @@ pub struct FeatureFlagsResult {
 const CACHE_FILE: &str = "feature-flags.json";
 
 const NVIDIA_BACKEND_FLAG: &str = "nvidia_color_backend";
+const CLIENT_LOGIN_FLAG: &str = "client_login";
+const CLOUD_SYNC_FLAG: &str = "cloud_sync";
 
 #[derive(Default)]
 struct NvidiaBackendGate {
@@ -70,6 +72,78 @@ impl NvidiaBackendGate {
     }
 }
 
+#[derive(Default)]
+struct ClientFeatureGate {
+    env: String,
+    generation: u64,
+    client_login_enabled: Option<bool>,
+    cloud_sync_enabled: Option<bool>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ClientFeatureTransition {
+    committed: bool,
+    cloud_sync_enabled: bool,
+    cloud_sync_opened: bool,
+}
+
+impl ClientFeatureGate {
+    fn resolve_login(&self, current_env: &str, default_when_absent: bool) -> bool {
+        if self.env == current_env {
+            if let Some(enabled) = self.client_login_enabled {
+                return enabled;
+            }
+        }
+        default_when_absent
+    }
+
+    fn resolve_cloud_sync(&self, current_env: &str, default_when_absent: bool) -> bool {
+        if !self.resolve_login(current_env, default_when_absent) {
+            return false;
+        }
+        if self.env == current_env {
+            if let Some(enabled) = self.cloud_sync_enabled {
+                return enabled;
+            }
+        }
+        default_when_absent
+    }
+
+    fn commit(
+        &mut self,
+        requested_env: &str,
+        current_env: &str,
+        generation: u64,
+        client_login_enabled: Option<bool>,
+        cloud_sync_enabled: Option<bool>,
+        default_when_absent: bool,
+    ) -> ClientFeatureTransition {
+        if self.generation != generation || requested_env != current_env {
+            return ClientFeatureTransition {
+                committed: false,
+                cloud_sync_enabled: self.resolve_cloud_sync(current_env, default_when_absent),
+                cloud_sync_opened: false,
+            };
+        }
+        let was_sync_enabled = self.resolve_cloud_sync(current_env, default_when_absent);
+        // cloud_sync is a child of client_login: disabling client_login disables cloud_sync too.
+        let effective_sync = if client_login_enabled == Some(false) {
+            Some(false)
+        } else {
+            cloud_sync_enabled
+        };
+        self.env = requested_env.into();
+        self.client_login_enabled = client_login_enabled;
+        self.cloud_sync_enabled = effective_sync;
+        let now_sync_enabled = self.resolve_cloud_sync(current_env, default_when_absent);
+        ClientFeatureTransition {
+            committed: true,
+            cloud_sync_enabled: now_sync_enabled,
+            cloud_sync_opened: !was_sync_enabled && now_sync_enabled,
+        }
+    }
+}
+
 // Cached flags may paint the UI, but only a fresh, current-environment remote
 // result may authorize the experimental driver path. Late fetches cannot reopen
 // a gate closed by a newer result or a server-environment change.
@@ -79,9 +153,60 @@ static NVIDIA_GATE: Mutex<NvidiaBackendGate> = Mutex::new(NvidiaBackendGate {
     enabled: false,
 });
 
+static CLIENT_FEATURE_GATE: Mutex<ClientFeatureGate> = Mutex::new(ClientFeatureGate {
+    env: String::new(),
+    generation: 0,
+    client_login_enabled: None,
+    cloud_sync_enabled: None,
+});
+
 pub(crate) fn nvidia_color_backend_enabled() -> bool {
     let gate = NVIDIA_GATE.lock().unwrap_or_else(|e| e.into_inner());
     gate.enabled && gate.env == current_env()
+}
+
+pub(crate) fn client_login_enabled() -> bool {
+    let gate = CLIENT_FEATURE_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    gate.resolve_login(&current_env(), cfg!(debug_assertions))
+}
+
+pub(crate) fn cloud_sync_enabled() -> bool {
+    let gate = CLIENT_FEATURE_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    gate.resolve_cloud_sync(&current_env(), cfg!(debug_assertions))
+}
+
+fn publish_client_feature_gate(
+    env: &str,
+    generation: u64,
+    client_login_enabled: Option<bool>,
+    cloud_sync_enabled: Option<bool>,
+) -> bool {
+    let transition = {
+        let mut gate = CLIENT_FEATURE_GATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        gate.commit(
+            env,
+            &current_env(),
+            generation,
+            client_login_enabled,
+            cloud_sync_enabled,
+            cfg!(debug_assertions),
+        )
+    };
+    if !transition.committed {
+        return false;
+    }
+    if !transition.cloud_sync_enabled {
+        crate::cloud_sync::cancel_auto_sync();
+    } else if transition.cloud_sync_opened {
+        crate::cloud_sync::notify_session_ready();
+    }
+    true
 }
 
 async fn publish_nvidia_gate(
@@ -214,13 +339,37 @@ pub async fn fetch_feature_flags() -> Result<FeatureFlagsResult, String> {
         gate.generation = gate.generation.wrapping_add(1);
         gate.generation
     };
+    let client_generation = {
+        let mut gate = CLIENT_FEATURE_GATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        gate.generation = gate.generation.wrapping_add(1);
+        gate.generation
+    };
+    let fallback_on_unavailable = if cfg!(debug_assertions) {
+        None
+    } else {
+        Some(false)
+    };
     let Some(payload) = fetch_remote().await else {
         publish_nvidia_gate(&requested_env, generation, false, color_generation).await;
+        publish_client_feature_gate(
+            &requested_env,
+            client_generation,
+            fallback_on_unavailable,
+            fallback_on_unavailable,
+        );
         return Err("feature flags 服务不可达".into());
     };
     // 响应结构可疑（flags 为空）按失败处理：宁可让前端隐藏入口
     if payload.flags.is_empty() {
         publish_nvidia_gate(&requested_env, generation, false, color_generation).await;
+        publish_client_feature_gate(
+            &requested_env,
+            client_generation,
+            fallback_on_unavailable,
+            fallback_on_unavailable,
+        );
         return Err("feature flags 响应为空".into());
     }
     let enabled = payload
@@ -228,7 +377,17 @@ pub async fn fetch_feature_flags() -> Result<FeatureFlagsResult, String> {
         .get(NVIDIA_BACKEND_FLAG)
         .copied()
         .unwrap_or(false);
+    let login_enabled = payload.flags.get(CLIENT_LOGIN_FLAG).copied();
+    let sync_enabled = payload.flags.get(CLOUD_SYNC_FLAG).copied();
     if !publish_nvidia_gate(&requested_env, generation, enabled, color_generation).await {
+        return Err("feature flags 查询已被更新的请求或环境切换替代".into());
+    }
+    if !publish_client_feature_gate(
+        &requested_env,
+        client_generation,
+        login_enabled,
+        sync_enabled,
+    ) {
         return Err("feature flags 查询已被更新的请求或环境切换替代".into());
     }
     write_cache(&payload);
@@ -265,5 +424,44 @@ mod nvidia_gate_tests {
         assert!(!gate.commit("production", "staging", 3, true));
         assert!(!gate.enabled);
         assert_eq!(gate.env, "production");
+    }
+
+    #[test]
+    fn client_feature_gate_enforces_parent_child_and_generation_isolation() {
+        let mut gate = ClientFeatureGate {
+            env: "production".into(),
+            generation: 1,
+            client_login_enabled: None,
+            cloud_sync_enabled: None,
+        };
+        // Parent off forces child cloud_sync off even in dev mode (default_when_absent=true).
+        let t1 = gate.commit("production", "production", 1, Some(false), Some(true), true);
+        assert!(t1.committed);
+        assert!(!t1.cloud_sync_enabled);
+        assert!(!gate.resolve_login("production", true));
+        assert!(!gate.resolve_cloud_sync("production", true));
+
+        // Explicit child false in dev mode disables cloud_sync while keeping login open.
+        gate.generation = 2;
+        let t2 = gate.commit("production", "production", 2, Some(true), Some(false), true);
+        assert!(t2.committed);
+        assert!(gate.resolve_login("production", true));
+        assert!(!gate.resolve_cloud_sync("production", true));
+
+        // Both on opens cloud_sync.
+        gate.generation = 3;
+        let t3 = gate.commit("production", "production", 3, Some(true), Some(true), false);
+        assert!(t3.committed);
+        assert!(t3.cloud_sync_enabled);
+        assert!(t3.cloud_sync_opened);
+
+        // Stale generation cannot mutate gate.
+        let stale = gate.commit("production", "production", 1, Some(false), Some(false), false);
+        assert!(!stale.committed);
+        assert!(gate.resolve_cloud_sync("production", false));
+
+        // Cross-environment result cannot authorize the new environment.
+        let cross = gate.commit("production", "staging", 3, Some(true), Some(true), false);
+        assert!(!cross.committed);
     }
 }

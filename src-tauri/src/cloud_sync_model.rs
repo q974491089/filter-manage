@@ -132,31 +132,36 @@ pub(crate) fn validate_manifest(manifest: &SyncManifest) -> Result<(), String> {
     let valid_text = |value: &str| !value.trim().is_empty() && !value.chars().any(char::is_control);
     let mut rule_ids = HashSet::new();
     for rule in &manifest.process_rules {
-        if !valid_text(&rule.id)
-            || !rule_ids.insert(&rule.id)
-            || !valid_text(&rule.process_name)
-            || !presets.contains(&fold(&rule.config_name))
-        {
+        if !valid_text(&rule.id) || !rule_ids.insert(&rule.id) || !valid_text(&rule.process_name) {
+            return Err(format!("进程规则「{}」的 ID 或进程名无效", rule.process_name));
+        }
+        if !presets.contains(&fold(&rule.config_name)) {
             return Err(format!(
-                "进程规则「{}」的 ID、进程名或方案引用无效",
-                rule.process_name
+                "进程规则「{}」引用的方案「{}」不存在，请先打开「设置 → 快捷键」清理失效绑定后重试",
+                rule.process_name, rule.config_name
             ));
         }
     }
     let mut shortcuts = HashSet::new();
     for binding in &manifest.shortcuts {
-        if !valid_text(&binding.shortcut)
-            || !shortcuts.insert(fold(binding.shortcut.trim()))
-            || !presets.contains(&fold(&binding.config_name))
-        {
-            return Err(format!("快捷键「{}」重复或方案引用无效", binding.shortcut));
+        if !valid_text(&binding.shortcut) {
+            return Err(format!("快捷键「{}」格式无效", binding.shortcut));
+        }
+        if !presets.contains(&fold(&binding.config_name)) {
+            return Err(format!(
+                "快捷键「{}」引用的方案「{}」不存在，请打开「设置 → 快捷键」自动清理后重试",
+                binding.shortcut, binding.config_name
+            ));
+        }
+        if !shortcuts.insert(fold(binding.shortcut.trim())) {
+            return Err(format!("快捷键「{}」存在重复绑定", binding.shortcut));
         }
     }
     Ok(())
 }
 
 // Restore skips invalid optional automation with warnings; its color/file core must still be valid.
-fn validate_manifest_core(manifest: &SyncManifest) -> Result<(), String> {
+pub(crate) fn validate_manifest_core(manifest: &SyncManifest) -> Result<(), String> {
     if manifest.schema_version != 1 {
         return Err("不支持的云同步清单版本".into());
     }

@@ -12,11 +12,17 @@ test("cloud operations use only frozen native commands and exact parameter names
   await cloud.cloudSyncStatus();
   await cloud.cloudSyncUpload({ baseRevision: 2, expectedLocalVersion: "local-sha", includeAutomation: false });
   await cloud.cloudSyncRestore({ revision: 3, expectedLocalVersion: "local-sha", includeAutomation: true });
+  await cloud.cloudSyncGetAutoState();
+  await cloud.cloudSyncSetAutoConfig({ enabled: true, includeAutomation: true });
+  await cloud.cloudSyncCheckRemote();
   assert.deepEqual(calls, [
     ["cloud_sync_preview", undefined],
     ["cloud_sync_status", undefined],
     ["cloud_sync_upload", { baseRevision: 2, expectedLocalVersion: "local-sha", includeAutomation: false }],
     ["cloud_sync_restore", { revision: 3, expectedLocalVersion: "local-sha", includeAutomation: true }],
+    ["cloud_sync_get_auto_state", undefined],
+    ["cloud_sync_set_auto_config", { enabled: true, includeAutomation: true }],
+    ["cloud_sync_check_remote", undefined],
   ]);
 });
 
@@ -31,6 +37,8 @@ test("production login and sync entries require explicit true; dev has a local e
     assert.equal(flags.isClientFeatureEnabled({ [key]: "true" }, key, false), false);
     assert.equal(flags.isClientFeatureEnabled({ [key]: true }, key, false), true);
     assert.equal(flags.isClientFeatureEnabled({}, key, true), true);
+    assert.equal(flags.isClientFeatureEnabled({ [key]: true }, key, true), true);
+    assert.equal(flags.isClientFeatureEnabled({ [key]: false }, key, true), false);
   }
   assert.equal(flags.isFeatureEnabled({}, flags.FEATURE_NVIDIA_COLOR_BACKEND), false);
 });

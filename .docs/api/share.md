@@ -1,5 +1,7 @@
 # 方案分享（Share Link）— 接口契约
 
+> 2026-11-29：内置 `avatarId` 服务端能力随账号绑定同一镜像提升线上，旧分享行与三条公开响应检查通过。R2 素材已发布；本次没有发布官网头像展示代码或正式客户端安装包。
+>
 > 服务端：filter-manage-api `server-go/internal/share`（market 二进制 :9879）
 > 落地页：官网 `https://filter-manage.6ya.site/s/<slug>`（EdgeOne Pages Edge Function 注入 `og:*`，公开只读）；管理台 `/s/:slug` 保留为预发与兜底
 > 客户端：`src/lib/share.ts` + `src-tauri/src/icc.rs`（`read_icc_file` / `import_shared_icc`）+ `debug_recorder.rs`（`copy_text`）
@@ -26,6 +28,7 @@
 | size_bytes | bigint | 来自网关 HEAD，不信客户端 |
 | cover_key / thumb_key | text | `icc-images/{sha}.webp` |
 | contributor_id / contributor_name | text | 匿名 UUID / 可选昵称 |
+| avatar_id | text NOT NULL DEFAULT '' | 可选内置头像 ID；旧分享为空；不存图片、路径或外部 URL |
 | status | text | ACTIVE / REVOKED |
 | import_count | bigint | 显式导入计数 |
 | ip_hash | text | HMAC(IP)，仅用于日配额 |
@@ -54,11 +57,26 @@
   "coverKey": "icc-images/<sha>.webp",
   "thumbKey": "icc-images/<sha>.webp",
   "contributorId": "<uuid>",
-  "contributorName": "小明"
+  "contributorName": "小明",
+  "avatarId": "beach-sunset"
 }
 ```
 
-公开详情（`item`）**不含 `contributorId`**，只保留可选昵称。
+公开详情（`item`）**不含 `contributorId`**，保留可选昵称和 `avatarId`。管理列表、创建和撤销响应也带 `avatarId`。旧客户端可省略或传空字符串；旧分享迁移后保持空字符串，接收端展示通用头像或原来的作者文字。
+
+## 内置分享头像（2026-11-28）
+
+分享窗口可从二次元、海滩、山水风景三组选择内置头像。登录后默认沿用本机选择的内置图；本机使用自定义图片时回退为稳定的内置风景图。分享头像仅作用于当前分享，不修改「我的信息」中的本机偏好，也不改变匿名分享的归属规则。
+
+创建请求只发送 `avatarId`，前端明确列出序列化字段，丢弃额外的 `avatar` / `dataUrl` / `localPath` 等属性。服务端只允许空值或以下 12 个 ID，其他字符串（包括远程 URL、data URL、路径和未知编号）返回 400，不写库：
+
+`anime-summer`、`anime-ink`、`anime-peach`、`anime-jade`、`beach-waves`、`beach-lagoon`、`beach-sunset`、`beach-harbor`、`landscape-peaks`、`landscape-pines`、`landscape-lake`、`landscape-ink`。
+
+客户端选择器和导入预览使用打包的同版本图片；官网和预发落地页按本地白名单将编号解析为固定资源 `https://filter-manage-download.xyls.us.kg/avatars/v1/<id>.jpg`，不直接使用分享内容提供的图片 URL。未知/缺失编号和图片加载失败均可回退，不影响方案导入。
+
+12 张公开图片与 `catalog.json`、`README.md`、两份许可文本已提前发布到 R2 `avatars/v1/`，共 16 个对象。所有对象设置 `public, max-age=31536000, immutable`，图片编号及对应内容保持稳定；后续替换内容应使用新版本前缀和新编号，避免旧分享换图。重复发布工具 `scripts/publish-builtin-avatars.py` 读取运行时 `R2_ACCOUNT_ID` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` / `R2_BUCKET` / `R2_PUBLIC_URL`，检查目录白名单、已存在内容与公开下载 SHA-256，拒绝覆盖不同的不可变对象；可通过 `--upload-only` 与 `--verify-only` 分开上传及公网校验。不在源码或文档中保存密钥。
+
+本地自定义图片继续只在本机，不进入分享、账户资料、R2 上传或云备份。选择器不增加素材许可说明入口，来源及许可随静态素材文件保留。
 
 ## 管理端点（仅 ADMIN / EDITOR 会话）
 

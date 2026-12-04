@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 // ─── 公共数据类型 ────────────────────────────────────────────────────────────
 
@@ -26,7 +26,7 @@ pub struct ColorConfig {
     pub icc_profile: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct ShortcutBinding {
     pub shortcut: String,
     pub config_name: String,
@@ -81,6 +81,12 @@ pub struct AppSettings {
     /// 正式版在 server_env 中强制忽略此值，见 src/server_env.rs。
     #[serde(default)]
     pub api_env: String,
+    /// 是否开启自动云同步（本地偏好，不进 SyncManifest）
+    #[serde(default)]
+    pub cloud_auto_sync: bool,
+    /// 云同步是否包含快捷键与进程规则（本地偏好，默认 true，自动与手动同步共用）
+    #[serde(default = "default_true")]
+    pub cloud_sync_automation: bool,
 }
 
 fn default_true() -> bool { true }
@@ -100,6 +106,8 @@ impl Default for AppSettings {
             process_rules: Vec::new(),
             contributor_id: String::new(),
             api_env: String::new(),
+            cloud_auto_sync: false,
+            cloud_sync_automation: true,
         }
     }
 }
@@ -143,10 +151,14 @@ pub(crate) fn lock_store() -> Result<std::sync::MutexGuard<'static, ()>, String>
 
 pub(crate) fn read_store() -> Result<AppStore, String> {
     let path = app_path()?;
+    read_store_from(&path)
+}
+
+fn read_store_from(path: &Path) -> Result<AppStore, String> {
     if !path.exists() {
         return Ok(AppStore::default());
     }
-    let json = fs::read_to_string(&path)
+    let json = fs::read_to_string(path)
         .map_err(|e| format!("Failed to read app.json: {}", e))?;
 
     // 主文件解析失败时自动降级读备份
@@ -169,18 +181,22 @@ pub(crate) fn read_store() -> Result<AppStore, String> {
 
 pub(crate) fn write_store(store: &AppStore) -> Result<(), String> {
     let path = app_path()?;
+    write_store_to(&path, store)
+}
+
+fn write_store_to(path: &Path, store: &AppStore) -> Result<(), String> {
     let json = serde_json::to_string_pretty(store)
         .map_err(|e| format!("Failed to serialize app store: {}", e))?;
 
     // 写前备份（app.json.bak），损坏时可手动恢复。
     // 只在现有主文件能正常解析时才覆盖备份——否则一个损坏的主文件会把最后一份可用备份冲掉。
     if path.exists() {
-        let main_ok = fs::read_to_string(&path)
+        let main_ok = fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str::<AppStore>(&s).ok())
             .is_some();
         if main_ok {
-            let _ = fs::copy(&path, path.with_extension("json.bak"));
+            let _ = fs::copy(path, path.with_extension("json.bak"));
         }
     }
 
@@ -195,7 +211,7 @@ pub(crate) fn write_store(store: &AppStore) -> Result<(), String> {
         f.sync_all()
             .map_err(|e| format!("Failed to flush app.json.tmp: {}", e))?;
     }
-    fs::rename(&tmp, &path)
+    fs::rename(&tmp, path)
         .map_err(|e| format!("Failed to rename app.json.tmp: {}", e))
 }
 
@@ -211,10 +227,72 @@ fn app_path() -> Result<PathBuf, String> {
 //
 // 迁移是幂等的，旧文件迁移成功后删除。
 
+/// 旧版散落单预设文件（v0.2.0~v0.2.8）的内容特征白名单结构。
+///
+/// 判定规则（全部满足才视为旧版单预设，其他 JSON 静默忽略，无需维护黑名单）：
+/// 1. 字段集合严格匹配（`deny_unknown_fields` 拒绝任意非预设字段）；
+/// 2. 包含旧版必填颜色字段（`name` / `brightness` / `contrast` / `gamma` / `digital_vibrance`）；
+/// 3. `name` 非空且与文件名主干一致（旧版一律以 `format!("{}.json", config.name)` 落盘）。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyPresetFile {
+    name: String,
+    #[serde(default)]
+    icon: Option<String>,
+    brightness: i32,
+    contrast: i32,
+    gamma: f64,
+    digital_vibrance: i32,
+    #[serde(default)]
+    rgb_r: i32,
+    #[serde(default)]
+    rgb_g: i32,
+    #[serde(default)]
+    rgb_b: i32,
+    #[serde(default)]
+    resolution: Option<String>,
+    #[serde(default)]
+    icc_profile: Option<String>,
+}
+
+fn parse_legacy_preset_file(stem: &str, json: &str) -> Option<ColorConfig> {
+    if stem.is_empty() {
+        return None;
+    }
+    let legacy = serde_json::from_str::<LegacyPresetFile>(json).ok()?;
+    if legacy.name.is_empty() || !legacy.name.eq_ignore_ascii_case(stem) {
+        return None;
+    }
+    Some(ColorConfig {
+        name: legacy.name,
+        icon: legacy.icon,
+        brightness: legacy.brightness,
+        contrast: legacy.contrast,
+        gamma: legacy.gamma,
+        digital_vibrance: legacy.digital_vibrance,
+        rgb_r: legacy.rgb_r,
+        rgb_g: legacy.rgb_g,
+        rgb_b: legacy.rgb_b,
+        resolution: legacy.resolution,
+        icc_profile: legacy.icc_profile,
+    })
+}
+
 pub fn migrate_legacy_files() -> Result<(), String> {
     let _transaction = lock_store()?;
     let config_dir = get_config_dir()?;
-    let mut store = read_store()?;
+    migrate_legacy_files_in(&config_dir)
+}
+
+fn migrate_legacy_files_in(config_dir: &Path) -> Result<(), String> {
+    let app_file = config_dir.join(APP_FILE);
+    // app.json 已存在说明已经在使用单文件格式（已完成迁移或新版首次保存），
+    // 不再扫描全目录旧预设，避免误扫其他模块同目录写入的 JSON 文件。
+    if app_file.exists() {
+        return Ok(());
+    }
+
+    let mut store = read_store_from(&app_file)?;
     let mut existing: std::collections::HashSet<String> =
         store.presets.iter().map(|p| p.name.clone()).collect();
     let mut dirty = false;
@@ -276,31 +354,33 @@ pub fn migrate_legacy_files() -> Result<(), String> {
         }
     }
 
-    // 迁移散落的单个 *.json 预设文件
-    if let Ok(entries) = fs::read_dir(&config_dir) {
+    // 迁移散落的单个 *.json 预设文件（按内容特征白名单识别，不匹配的 JSON 静默跳过）
+    if let Ok(entries) = fs::read_dir(config_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            let file_name = path.file_name()
+            let file_name = path
+                .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_string();
-            if file_name == APP_FILE {
+                .unwrap_or("");
+            // 仅跳过本迁移流程自己管理的固定入口文件，不依赖外部模块文件名的黑名单
+            if file_name.eq_ignore_ascii_case(APP_FILE)
+                || file_name.eq_ignore_ascii_case("__settings__.json")
+                || file_name.eq_ignore_ascii_case("profiles.json")
+            {
                 continue;
             }
-            let stem = path.file_stem()
+            let stem = path
+                .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_string();
-            // 解析不出来的文件不迁移也不删除，留在原地等人工处理
             let Ok(json) = fs::read_to_string(&path) else {
-                eprintln!("[migrate] {file_name} 读取失败，保留原文件");
                 continue;
             };
-            let Ok(mut config) = serde_json::from_str::<ColorConfig>(&json) else {
-                eprintln!("[migrate] {file_name} 解析失败，保留原文件");
+            let Some(mut config) = parse_legacy_preset_file(&stem, &json) else {
                 continue;
             };
             if existing.insert(stem.clone()) {
@@ -318,7 +398,7 @@ pub fn migrate_legacy_files() -> Result<(), String> {
     }
 
     if dirty {
-        write_store(&store)?;
+        write_store_to(&app_file, &store)?;
     }
 
     // 落盘成功之后才删旧文件：write_store 失败会直接返回 Err，旧配置原样留着下次再迁
@@ -333,14 +413,18 @@ pub fn migrate_legacy_files() -> Result<(), String> {
 
 #[tauri::command]
 pub fn save_config(config: ColorConfig) -> Result<(), String> {
-    let _transaction = lock_store()?;
-    let mut store = read_store()?;
-    if let Some(existing) = store.presets.iter_mut().find(|p| p.name == config.name) {
-        *existing = config;
-    } else {
-        store.presets.push(config);
+    {
+        let _transaction = lock_store()?;
+        let mut store = read_store()?;
+        if let Some(existing) = store.presets.iter_mut().find(|p| p.name == config.name) {
+            *existing = config;
+        } else {
+            store.presets.push(config);
+        }
+        write_store(&store)?;
     }
-    write_store(&store)
+    crate::cloud_sync::notify_local_change();
+    Ok(())
 }
 
 #[tauri::command]
@@ -361,59 +445,158 @@ pub fn list_configs() -> Result<Vec<ColorConfig>, String> {
     Ok(configs)
 }
 
-#[tauri::command]
-pub fn delete_config(name: String) -> Result<(), String> {
-    let _transaction = lock_store()?;
-    let mut store = read_store()?;
-    let before = store.presets.len();
-    store.presets.retain(|p| p.name != name);
-    if store.presets.len() == before {
-        return Err(format!("Config '{}' not found", name));
+#[derive(Debug, Default)]
+pub(crate) struct OrphanPruneReport {
+    pub removed_shortcuts: Vec<ShortcutBinding>,
+    pub removed_process_rules: usize,
+    pub removed_tray_presets: usize,
+}
+
+impl OrphanPruneReport {
+    pub(crate) fn has_removed(&self) -> bool {
+        !self.removed_shortcuts.is_empty()
+            || self.removed_process_rules > 0
+            || self.removed_tray_presets > 0
     }
-    if store.default_preset.as_deref() == Some(name.as_str()) {
-        store.default_preset = None;
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct OrphanCleanupResult {
+    pub settings: AppSettings,
+    pub removed_shortcuts: Vec<ShortcutBinding>,
+    pub removed_process_rules: usize,
+    pub removed_tray_presets: usize,
+}
+
+/// 清理指向不存在方案的孤儿快捷键、进程规则和托盘方案，并去重快捷键。
+/// 所有设置持久化路径与快捷键页检测共用此规则，防止孤儿绑定写入或滞留。
+pub(crate) fn prune_orphan_bindings(
+    settings: &mut AppSettings,
+    presets: &[ColorConfig],
+) -> OrphanPruneReport {
+    let valid_user_preset = |name: &str| {
+        name != DEFAULT_CONFIG_NAME && presets.iter().any(|p| p.name == name)
+    };
+    let valid_target = |name: &str| name == DEFAULT_CONFIG_NAME || valid_user_preset(name);
+
+    let mut report = OrphanPruneReport::default();
+
+    let mut seen_shortcuts = std::collections::HashSet::new();
+    let mut seen_configs = std::collections::HashSet::new();
+    let mut kept_shortcuts = Vec::with_capacity(settings.shortcuts.len());
+    for binding in settings.shortcuts.drain(..) {
+        let normalized = binding.shortcut.trim().to_lowercase();
+        let keep = !normalized.is_empty()
+            && valid_target(&binding.config_name)
+            && seen_shortcuts.insert(normalized)
+            && seen_configs.insert(binding.config_name.clone());
+        if keep {
+            kept_shortcuts.push(binding);
+        } else {
+            report.removed_shortcuts.push(binding);
+        }
     }
-    // 级联清理引用被删方案的设置，避免留下指向不存在方案的孤儿快捷键/规则/托盘项
-    store.settings.shortcuts.retain(|s| s.config_name != name);
-    store.settings.process_rules.retain(|r| r.config_name != name);
-    store.settings.tray_presets.retain(|t| *t != name);
-    write_store(&store)
+    settings.shortcuts = kept_shortcuts;
+
+    let rules_before = settings.process_rules.len();
+    settings
+        .process_rules
+        .retain(|r| valid_target(&r.config_name));
+    report.removed_process_rules = rules_before - settings.process_rules.len();
+
+    let tray_before = settings.tray_presets.len();
+    let mut seen_tray = std::collections::HashSet::new();
+    settings
+        .tray_presets
+        .retain(|name| valid_user_preset(name) && seen_tray.insert(name.clone()));
+    report.removed_tray_presets = tray_before - settings.tray_presets.len();
+
+    report
 }
 
 #[tauri::command]
-pub fn rename_config(old_name: String, new_name: String) -> Result<(), String> {
-    let _transaction = lock_store()?;
+pub fn delete_config(app: tauri::AppHandle, name: String) -> Result<(), String> {
+    let (old, new, removed_shortcuts) = {
+        let _transaction = lock_store()?;
+        let mut store = read_store()?;
+        let before = store.presets.len();
+        store.presets.retain(|p| p.name != name);
+        if store.presets.len() == before {
+            return Err(format!("Config '{}' not found", name));
+        }
+        if store.default_preset.as_deref() == Some(name.as_str()) {
+            store.default_preset = None;
+        }
+        let old = store.settings.clone();
+        // 级联清理引用被删方案的设置，避免留下指向不存在方案的孤儿快捷键/规则/托盘项
+        let removed_shortcuts: Vec<String> = store
+            .settings
+            .shortcuts
+            .iter()
+            .filter(|s| s.config_name == name)
+            .map(|s| s.shortcut.clone())
+            .collect();
+        store.settings.shortcuts.retain(|s| s.config_name != name);
+        store.settings.process_rules.retain(|r| r.config_name != name);
+        store.settings.tray_presets.retain(|t| *t != name);
+        write_store(&store)?;
+        (old, store.settings, removed_shortcuts)
+    };
+    for shortcut in &removed_shortcuts {
+        crate::shortcut::unregister_shortcut(&app, shortcut);
+    }
+    crate::process_watcher::resubscribe_if_process_settings_changed(&old, &new);
+    crate::cloud_sync::notify_local_change();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn rename_config(app: tauri::AppHandle, old_name: String, new_name: String) -> Result<(), String> {
     if old_name == new_name {
         return Ok(());
     }
-    let mut store = read_store()?;
-    if store.presets.iter().any(|p| p.name == new_name) {
-        return Err(format!("Config '{}' already exists", new_name));
-    }
-    let preset = store.presets.iter_mut()
-        .find(|p| p.name == old_name)
-        .ok_or_else(|| format!("Config '{}' not found", old_name))?;
-    preset.name = new_name.clone();
-    if store.default_preset.as_deref() == Some(old_name.as_str()) {
-        store.default_preset = Some(new_name.clone());
-    }
-    // 级联更新引用旧名的设置，否则快捷键/进程规则/托盘列表会指向不存在的方案而静默失效
-    for s in store.settings.shortcuts.iter_mut() {
-        if s.config_name == old_name {
-            s.config_name = new_name.clone();
+    let (old, new, rebound_shortcuts) = {
+        let _transaction = lock_store()?;
+        let mut store = read_store()?;
+        if store.presets.iter().any(|p| p.name == new_name) {
+            return Err(format!("Config '{}' already exists", new_name));
         }
-    }
-    for r in store.settings.process_rules.iter_mut() {
-        if r.config_name == old_name {
-            r.config_name = new_name.clone();
+        let preset = store.presets.iter_mut()
+            .find(|p| p.name == old_name)
+            .ok_or_else(|| format!("Config '{}' not found", old_name))?;
+        preset.name = new_name.clone();
+        if store.default_preset.as_deref() == Some(old_name.as_str()) {
+            store.default_preset = Some(new_name.clone());
         }
-    }
-    for t in store.settings.tray_presets.iter_mut() {
-        if *t == old_name {
-            *t = new_name.clone();
+        let old = store.settings.clone();
+        // 级联更新引用旧名的设置，否则快捷键/进程规则/托盘列表会指向不存在的方案而静默失效
+        let mut rebound_shortcuts = Vec::new();
+        for s in store.settings.shortcuts.iter_mut() {
+            if s.config_name == old_name {
+                s.config_name = new_name.clone();
+                rebound_shortcuts.push(s.clone());
+            }
         }
+        for r in store.settings.process_rules.iter_mut() {
+            if r.config_name == old_name {
+                r.config_name = new_name.clone();
+            }
+        }
+        for t in store.settings.tray_presets.iter_mut() {
+            if *t == old_name {
+                *t = new_name.clone();
+            }
+        }
+        write_store(&store)?;
+        (old, store.settings, rebound_shortcuts)
+    };
+    for binding in &rebound_shortcuts {
+        crate::shortcut::reregister_shortcut(&app, binding);
     }
-    write_store(&store)
+    crate::process_watcher::resubscribe_if_process_settings_changed(&old, &new);
+    crate::cloud_sync::notify_local_change();
+    Ok(())
 }
 
 #[tauri::command]
@@ -464,6 +647,9 @@ pub(crate) fn update_app_settings<T>(
 ) -> Result<T, String> {
     let (result, old, new) = update_settings_transaction(&STORE_TRANSACTION, read_store, write_store, edit)?;
     crate::process_watcher::resubscribe_if_process_settings_changed(&old, &new);
+    if old.shortcuts != new.shortcuts || old.process_rules != new.process_rules {
+        crate::cloud_sync::notify_local_change();
+    }
     Ok(result)
 }
 
@@ -482,22 +668,69 @@ fn update_settings_transaction<T>(
 }
 
 #[tauri::command]
-pub fn save_app_settings(mut settings: AppSettings) -> Result<(), String> {
-    let _transaction = lock_store()?;
-    let mut store = read_store()?;
-    // 前端设置表单不感知 contributor_id / api_env；整包保存时不能把它们清空。
-    if settings.contributor_id.trim().is_empty() {
-        settings.contributor_id = store.settings.contributor_id.clone();
+pub fn save_app_settings(app: tauri::AppHandle, mut settings: AppSettings) -> Result<(), String> {
+    let (old, new, removed_shortcuts) = {
+        let _transaction = lock_store()?;
+        let mut store = read_store()?;
+        // 前端设置表单不感知 contributor_id / api_env / 云同步偏好；整包保存时不能把它们覆盖。
+        if settings.contributor_id.trim().is_empty() {
+            settings.contributor_id = store.settings.contributor_id.clone();
+        }
+        if settings.api_env.trim().is_empty() && !store.settings.api_env.is_empty() {
+            settings.api_env = store.settings.api_env.clone();
+        }
+        settings.cloud_auto_sync = store.settings.cloud_auto_sync;
+        settings.cloud_sync_automation = store.settings.cloud_sync_automation;
+        // 强制剔除指向不存在方案的孤儿绑定，防止过期前端状态把已删/改名的快捷键写回磁盘。
+        let pruned = prune_orphan_bindings(&mut settings, &store.presets);
+        let old = store.settings.clone();
+        store.settings = settings;
+        write_store(&store)?;
+        (old, store.settings, pruned.removed_shortcuts)
+    };
+    for binding in &removed_shortcuts {
+        crate::shortcut::unregister_shortcut(&app, &binding.shortcut);
     }
-    if settings.api_env.trim().is_empty() && !store.settings.api_env.is_empty() {
-        settings.api_env = store.settings.api_env.clone();
-    }
-    let old = store.settings.clone();
-    store.settings = settings;
-    write_store(&store)?;
     // ConfigManager 等经整包 settings 改 process_rules 时也要重订 WMI
-    crate::process_watcher::resubscribe_if_process_settings_changed(&old, &store.settings);
+    crate::process_watcher::resubscribe_if_process_settings_changed(&old, &new);
+    if old.shortcuts != new.shortcuts || old.process_rules != new.process_rules {
+        crate::cloud_sync::notify_local_change();
+    }
     Ok(())
+}
+
+/// 扫描并清理指向不存在方案的孤儿快捷键、进程规则与托盘方案。
+/// 返回清理后的最新设置与被移除条目，供启动初始化和设置「快捷键」页自动修复使用。
+#[tauri::command]
+pub fn cleanup_orphan_bindings(app: tauri::AppHandle) -> Result<OrphanCleanupResult, String> {
+    let (old, new, pruned) = {
+        let _transaction = lock_store()?;
+        let mut store = read_store()?;
+        let old = store.settings.clone();
+        let pruned = prune_orphan_bindings(&mut store.settings, &store.presets);
+        if pruned.has_removed() {
+            write_store(&store)?;
+        }
+        (old, store.settings, pruned)
+    };
+    for binding in &pruned.removed_shortcuts {
+        crate::shortcut::unregister_shortcut(&app, &binding.shortcut);
+    }
+    if pruned.removed_process_rules > 0 {
+        crate::process_watcher::resubscribe_if_process_settings_changed(&old, &new);
+    }
+    if pruned.removed_tray_presets > 0 {
+        let _ = crate::tray::refresh_tray_menu(app);
+    }
+    if !pruned.removed_shortcuts.is_empty() || pruned.removed_process_rules > 0 {
+        crate::cloud_sync::notify_local_change();
+    }
+    Ok(OrphanCleanupResult {
+        settings: new,
+        removed_shortcuts: pruned.removed_shortcuts,
+        removed_process_rules: pruned.removed_process_rules,
+        removed_tray_presets: pruned.removed_tray_presets,
+    })
 }
 
 /// 返回本地匿名投稿 UUID；不存在时生成并写回设置。
@@ -556,5 +789,241 @@ mod settings_transaction_tests {
         let saved = state.lock().unwrap();
         assert_eq!(saved.settings.process_rules[0].id,"restored");
         assert_eq!(saved.settings.shortcuts[0].config_name,"native");
+    }
+}
+
+#[cfg(test)]
+mod legacy_migration_tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "filter-manage-config-migrate-test-{}",
+                uuid::Uuid::new_v4()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sample_preset(name: &str) -> ColorConfig {
+        ColorConfig {
+            name: name.to_string(),
+            icon: None,
+            brightness: 50,
+            contrast: 50,
+            gamma: 1.0,
+            digital_vibrance: 50,
+            rgb_r: 0,
+            rgb_g: 0,
+            rgb_b: 0,
+            resolution: None,
+            icc_profile: None,
+        }
+    }
+
+    #[test]
+    fn whitelist_accepts_only_valid_legacy_preset_structure_and_matching_name() {
+        // v0.2.0 真实旧预设（无 icon/rgb/resolution 字段）
+        let v020 = r#"{"name":"CS2","brightness":50,"contrast":55,"gamma":1.1,"digital_vibrance":75,"icc_profile":null}"#;
+        let parsed = parse_legacy_preset_file("CS2", v020).expect("valid v0.2.0 preset");
+        assert_eq!(parsed.name, "CS2");
+        assert_eq!(parsed.digital_vibrance, 75);
+
+        // __default__.json 同样满足特征白名单
+        let default_json = r#"{"name":"__default__","brightness":50,"contrast":50,"gamma":1.0,"digital_vibrance":50,"icc_profile":null}"#;
+        assert!(parse_legacy_preset_file("__default__", default_json).is_some());
+
+        // 非预设模块 JSON（任意未来模块文件）直接拒绝
+        assert!(parse_legacy_preset_file(
+            "feature-flags",
+            r#"{"version":1,"flags":{"share":true},"env":"prod"}"#,
+        )
+        .is_none());
+        assert!(parse_legacy_preset_file(
+            "future-module-state",
+            r#"{"enabled":true,"items":[]}"#,
+        )
+        .is_none());
+
+        // 带额外未知字段的 JSON 即使包含颜色字段也拒绝
+        let with_extra = r#"{"name":"CS2","brightness":50,"contrast":50,"gamma":1.0,"digital_vibrance":50,"extra":1}"#;
+        assert!(parse_legacy_preset_file("CS2", with_extra).is_none());
+
+        // 文件名与内部 name 不匹配（如备份/草稿文件）也拒绝
+        assert!(parse_legacy_preset_file("CS2-backup", v020).is_none());
+    }
+
+    #[test]
+    fn migrates_legacy_files_and_keeps_module_json_files() {
+        let dir = TempDir::new();
+        let mut settings = AppSettings::default();
+        settings.autostart = true;
+        fs::write(
+            dir.0.join("__settings__.json"),
+            serde_json::to_string(&settings).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.0.join("CS2.json"),
+            r#"{"name":"CS2","brightness":50,"contrast":55,"gamma":1.1,"digital_vibrance":75,"icc_profile":null}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.0.join("__default__.json"),
+            serde_json::to_string(&sample_preset(DEFAULT_CONFIG_NAME)).unwrap(),
+        )
+        .unwrap();
+        let flags_json = r#"{"version":1,"flags":{"share":true},"env":"prod"}"#;
+        fs::write(dir.0.join("feature-flags.json"), flags_json).unwrap();
+        fs::write(dir.0.join("display-color-settings.json"), r#"{"backend":"gdi"}"#).unwrap();
+        fs::write(dir.0.join("future-arbitrary-cache.json"), r#"{"foo":"bar"}"#).unwrap();
+        // 文件名不匹配的备份文件也不会被误吞
+        fs::write(
+            dir.0.join("manual-backup.json"),
+            serde_json::to_string(&sample_preset("CS2")).unwrap(),
+        )
+        .unwrap();
+
+        migrate_legacy_files_in(&dir.0).unwrap();
+
+        let app_file = dir.0.join(APP_FILE);
+        assert!(app_file.exists());
+        let migrated = read_store_from(&app_file).unwrap();
+        assert!(migrated.settings.autostart);
+        assert_eq!(migrated.default_preset.as_deref(), Some(DEFAULT_CONFIG_NAME));
+        assert_eq!(migrated.presets.len(), 2);
+        assert!(migrated.presets.iter().any(|p| p.name == "CS2"));
+        assert!(migrated.presets.iter().any(|p| p.name == DEFAULT_CONFIG_NAME));
+        assert!(!dir.0.join("__settings__.json").exists());
+        assert!(!dir.0.join("CS2.json").exists());
+        assert!(!dir.0.join("__default__.json").exists());
+        assert_eq!(
+            fs::read_to_string(dir.0.join("feature-flags.json")).unwrap(),
+            flags_json
+        );
+        assert!(dir.0.join("display-color-settings.json").exists());
+        assert!(dir.0.join("future-arbitrary-cache.json").exists());
+        assert!(dir.0.join("manual-backup.json").exists());
+    }
+
+    #[test]
+    fn skips_directory_scan_once_app_json_exists() {
+        let dir = TempDir::new();
+        let app_file = dir.0.join(APP_FILE);
+        write_store_to(&app_file, &AppStore::default()).unwrap();
+        fs::write(
+            dir.0.join("extra-draft.json"),
+            serde_json::to_string(&sample_preset("extra-draft")).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.0.join("feature-flags.json"),
+            r#"{"version":1,"flags":{},"env":"prod"}"#,
+        )
+        .unwrap();
+
+        migrate_legacy_files_in(&dir.0).unwrap();
+
+        let store = read_store_from(&app_file).unwrap();
+        assert!(store.presets.is_empty());
+        assert!(dir.0.join("extra-draft.json").exists());
+        assert!(dir.0.join("feature-flags.json").exists());
+    }
+
+    #[test]
+    fn fresh_dir_with_only_feature_flags_does_not_create_app_json() {
+        let dir = TempDir::new();
+        let flags_path = dir.0.join("feature-flags.json");
+        let flags_json = r#"{"version":1,"flags":{},"env":"prod"}"#;
+        fs::write(&flags_path, flags_json).unwrap();
+
+        migrate_legacy_files_in(&dir.0).unwrap();
+
+        assert!(!dir.0.join(APP_FILE).exists());
+        assert_eq!(fs::read_to_string(&flags_path).unwrap(), flags_json);
+    }
+
+    #[test]
+    fn prunes_orphan_and_duplicate_bindings_while_preserving_valid_and_default() {
+        let presets = vec![sample_preset("CS2"), sample_preset("Valorant")];
+        let mut settings = AppSettings::default();
+        settings.shortcuts = vec![
+            ShortcutBinding {
+                shortcut: "CommandOrControl+Alt+F2".into(),
+                config_name: "三角洲调节".into(),
+            },
+            ShortcutBinding {
+                shortcut: "CommandOrControl+F1".into(),
+                config_name: DEFAULT_CONFIG_NAME.into(),
+            },
+            ShortcutBinding {
+                shortcut: "CommandOrControl+F2".into(),
+                config_name: "CS2".into(),
+            },
+            ShortcutBinding {
+                shortcut: "commandorcontrol+f2".into(),
+                config_name: "Valorant".into(),
+            },
+            ShortcutBinding {
+                shortcut: "CommandOrControl+F3".into(),
+                config_name: "CS2".into(),
+            },
+            ShortcutBinding {
+                shortcut: "   ".into(),
+                config_name: "Valorant".into(),
+            },
+        ];
+        settings.process_rules = vec![
+            ProcessRule {
+                id: "ok".into(),
+                process_name: "cs2.exe".into(),
+                config_name: "CS2".into(),
+                enabled: true,
+                restore_on_exit: true,
+            },
+            ProcessRule {
+                id: "default-ok".into(),
+                process_name: "default.exe".into(),
+                config_name: DEFAULT_CONFIG_NAME.into(),
+                enabled: true,
+                restore_on_exit: true,
+            },
+            ProcessRule {
+                id: "orphan".into(),
+                process_name: "old.exe".into(),
+                config_name: "已删方案".into(),
+                enabled: true,
+                restore_on_exit: true,
+            },
+        ];
+        settings.tray_presets = vec![
+            "CS2".into(),
+            "已删方案".into(),
+            DEFAULT_CONFIG_NAME.into(),
+            "CS2".into(),
+        ];
+
+        let report = prune_orphan_bindings(&mut settings, &presets);
+
+        assert!(report.has_removed());
+        assert_eq!(report.removed_shortcuts.len(), 4);
+        assert_eq!(report.removed_shortcuts[0].config_name, "三角洲调节");
+        assert_eq!(settings.shortcuts.len(), 2);
+        assert_eq!(settings.shortcuts[0].config_name, DEFAULT_CONFIG_NAME);
+        assert_eq!(settings.shortcuts[1].config_name, "CS2");
+        assert_eq!(report.removed_process_rules, 1);
+        assert_eq!(settings.process_rules.len(), 2);
+        assert_eq!(report.removed_tray_presets, 3);
+        assert_eq!(settings.tray_presets, vec!["CS2".to_string()]);
     }
 }

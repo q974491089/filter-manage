@@ -182,3 +182,29 @@ export function createOAuthAttemptGuard() {
     isCurrent(start: number) { return start === generation; },
   };
 }
+
+export function createAuthInvalidationGuard<Session extends SessionShape>(initial: Session | null = null) {
+  let previous = initial;
+  let deferred: Session | null = null;
+  return {
+    observe(value: Session | null, context: { apiEnv: string; pending: boolean; loggingOut: boolean }): boolean {
+      if (value) {
+        previous = value;
+        deferred = null;
+        return false;
+      }
+      if (previous) deferred = previous;
+      previous = null;
+      if (context.loggingOut || deferred?.apiEnv !== context.apiEnv) {
+        deferred = null;
+        return false;
+      }
+      if (deferred && !context.pending) {
+        deferred = null;
+        return true;
+      }
+      return false;
+    },
+    reset() { previous = null; deferred = null; },
+  };
+}

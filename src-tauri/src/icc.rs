@@ -67,6 +67,22 @@ pub struct IccProfile {
     pub name: String,
     pub path: String,
     pub is_active: bool,
+    #[serde(default)]
+    pub is_protected: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteIccResult {
+    pub deleted_name: String,
+    pub detached_presets: Vec<String>,
+}
+
+/// Windows 系统内置关键色彩配置文件，禁止在应用内删除以免破坏系统默认色彩管理。
+pub(crate) fn is_protected_system_icc(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "srgb color space profile.icm" | "srgb iec61966-2.1.icc" | "rswop.icm"
+    )
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -1287,10 +1303,12 @@ pub fn get_icc_profiles() -> Result<Vec<IccProfile>, String> {
                     .unwrap_or("Unknown")
                     .to_string();
 
+                let is_protected = is_protected_system_icc(&name);
                 profiles.push(IccProfile {
                     name,
                     path: path.to_string_lossy().to_string(),
                     is_active: false,
+                    is_protected,
                 });
             }
         }
@@ -2268,6 +2286,7 @@ pub fn import_icc_profile(src_path: String) -> Result<String, String> {
     fs::copy(&src, &dest).map_err(|e| format!("Failed to copy ICC profile: {}", e))?;
 
     eprintln!("ICC: Imported '{}' -> '{}'", src_path, dest.display());
+    crate::cloud_sync::notify_local_change();
     Ok(file_name)
 }
 
@@ -2306,6 +2325,7 @@ fn install_icc_bytes(bytes: &[u8], stem: &str, tag: &str) -> Result<String, Stri
                 tag,
                 dest.display()
             );
+            crate::cloud_sync::notify_local_change();
             return Ok(file_name);
         }
         if let Ok(existing) = fs::read(&dest) {
@@ -2499,6 +2519,112 @@ fn sanitize_icc_file_stem(title: &str, id: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+fn validate_deletable_icc_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err("ICC 文件名无效".to_string());
+    }
+    let path = std::path::Path::new(trimmed);
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => {}
+        _ => return Err("ICC 文件名无效".to_string()),
+    }
+    if !is_icc_ext(path) {
+        return Err("仅支持删除 .icc 或 .icm 配置文件".to_string());
+    }
+    if is_protected_system_icc(trimmed) {
+        return Err("系统默认色彩配置文件不允许删除".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn preset_matches_icc(icc_value: Option<&str>, target_name: &str) -> bool {
+    let Some(raw) = icc_value else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let file_name = std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(trimmed);
+    file_name.eq_ignore_ascii_case(target_name)
+}
+
+fn delete_icc_in_dir(
+    dir: &std::path::Path,
+    profile_name: &str,
+    store: &mut crate::config::AppStore,
+) -> Result<DeleteIccResult, String> {
+    let clean_name = validate_deletable_icc_name(profile_name)?;
+    let target = dir.join(&clean_name);
+    let meta = fs::symlink_metadata(&target).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("找不到 ICC 文件「{}」", clean_name)
+        } else {
+            format!("无法读取 ICC 文件信息：{}", e)
+        }
+    })?;
+    if !meta.file_type().is_file() {
+        return Err("不支持删除目录或符号链接".to_string());
+    }
+    fs::remove_file(&target).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            format!("删除失败，文件「{}」可能正被系统或其他程序占用", clean_name)
+        } else {
+            format!("删除 ICC 文件失败：{}", e)
+        }
+    })?;
+
+    let mut detached_presets = Vec::new();
+    for preset in &mut store.presets {
+        if preset_matches_icc(preset.icc_profile.as_deref(), &clean_name) {
+            preset.icc_profile = None;
+            if preset.name == "__default__" {
+                detached_presets.push("默认配置".to_string());
+            } else {
+                detached_presets.push(preset.name.clone());
+            }
+        }
+    }
+
+    Ok(DeleteIccResult {
+        deleted_name: clean_name,
+        detached_presets,
+    })
+}
+
+/// 删除系统 ICC 目录中的指定配置文件，并自动解除引用该 ICC 的本地方案关联。
+/// 禁止删除 Windows 系统关键默认配置，且调用前遵循 store -> icc 锁序避免与云恢复死锁。
+#[tauri::command]
+pub fn delete_icc_profile(profile_name: String) -> Result<DeleteIccResult, String> {
+    let _store_guard = crate::config::lock_store()?;
+    let _files_guard = lock_icc_files()?;
+    let mut store = crate::config::read_store()?;
+    let result = delete_icc_in_dir(&color_dir(), &profile_name, &mut store)?;
+    if !result.detached_presets.is_empty() {
+        crate::config::write_store(&store)?;
+    }
+    eprintln!(
+        "ICC: Deleted '{}' (detached {} preset(s))",
+        result.deleted_name,
+        result.detached_presets.len()
+    );
+    crate::cloud_sync::notify_local_change();
+    Ok(result)
 }
 
 /// 导出 ICC 文件到指定目录
@@ -2774,5 +2900,82 @@ fn capture_primary_display_with_ramp(
         let _ = DeleteDC(memory_dc);
         ReleaseDC(None, screen_dc);
         capture_result
+    }
+}
+
+
+#[cfg(test)]
+mod delete_icc_tests {
+    use super::*;
+    use crate::config::{AppStore, ColorConfig};
+
+    fn sample_preset(name: &str, icc: Option<&str>) -> ColorConfig {
+        ColorConfig {
+            name: name.to_string(),
+            icon: None,
+            brightness: 50,
+            contrast: 50,
+            gamma: 1.0,
+            digital_vibrance: 50,
+            rgb_r: 0,
+            rgb_g: 0,
+            rgb_b: 0,
+            resolution: None,
+            icc_profile: icc.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn rejects_protected_system_and_invalid_icc_names() {
+        for protected in [
+            "sRGB Color Space Profile.icm",
+            "srgb color space profile.ICM",
+            "sRGB IEC61966-2.1.icc",
+            "RSWOP.icm",
+        ] {
+            assert!(is_protected_system_icc(protected));
+            assert!(validate_deletable_icc_name(protected).is_err());
+        }
+        for invalid in [
+            "",
+            "   ",
+            "../evil.icc",
+            "sub/evil.icc",
+            r"sub\evil.icc",
+            r"C:\evil.icc",
+            "notes.txt",
+            "bad\0.icc",
+        ] {
+            assert!(validate_deletable_icc_name(invalid).is_err(), "accepted {invalid:?}");
+        }
+        assert_eq!(
+            validate_deletable_icc_name("  CS2-Pro.icc  ").unwrap(),
+            "CS2-Pro.icc"
+        );
+    }
+
+    #[test]
+    fn deletes_user_icc_and_detaches_referencing_presets_case_insensitively() {
+        let dir = std::env::temp_dir().join(format!("fm-del-icc-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("FPS-Bright.icc");
+        fs::write(&file, b"synthetic-icc-bytes").unwrap();
+
+        let mut store = AppStore::default();
+        store.presets.push(sample_preset("CS2", Some("fps-bright.ICC")));
+        store.presets.push(sample_preset("日常", Some("other.icc")));
+        store.presets.push(sample_preset("__default__", Some(r"C:\Windows\System32\spool\drivers\color\FPS-Bright.icc")));
+
+        let res = delete_icc_in_dir(&dir, "FPS-Bright.icc", &mut store).unwrap();
+        assert_eq!(res.deleted_name, "FPS-Bright.icc");
+        assert_eq!(res.detached_presets, vec!["CS2".to_string(), "默认配置".to_string()]);
+        assert!(!file.exists());
+        assert_eq!(store.presets[0].icc_profile, None);
+        assert_eq!(store.presets[1].icc_profile.as_deref(), Some("other.icc"));
+        assert_eq!(store.presets[2].icc_profile, None);
+
+        // Second delete returns not-found cleanly
+        assert!(delete_icc_in_dir(&dir, "FPS-Bright.icc", &mut store).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

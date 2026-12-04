@@ -1,5 +1,48 @@
 use super::*;
-static INTENT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static INTENT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[tokio::test(flavor = "current_thread")]
+async fn oauth_link_rejects_changed_owners_and_foreign_completion_sessions() {
+    let _guard = INTENT_TEST_LOCK.lock().await;
+    let scope = TestScope::new("https://example.com");
+    let owner = stored(&scope.0, "original-account");
+    save_stored(&scope.0, &owner).unwrap();
+    let attempt = OAuthAttempt {
+        id: "synthetic-link".into(),
+        scope: scope.0.clone(),
+        cancelled: AtomicBool::new(false),
+        generation: intent_generation().unwrap(),
+        provider: "github".into(),
+        link_owner: Some(owner.clone()),
+    };
+    validate_oauth_owner(&attempt).unwrap();
+    let mut wire = Session {
+        token: "b".repeat(43),
+        expires_at: owner.expires_at.clone(),
+        account: owner.account.clone(),
+    };
+    validate_oauth_link_result(&attempt, &wire).unwrap();
+    wire.account = account("foreign-account");
+    assert!(validate_oauth_link_result(&attempt, &wire).is_err());
+    wire.account = owner.account.clone();
+    wire.token = owner.token.clone();
+    assert!(validate_oauth_link_result(&attempt, &wire).is_err());
+    save_stored(&scope.0, &stored(&scope.0, "another-account")).unwrap();
+    assert!(validate_oauth_owner(&attempt)
+        .unwrap_err()
+        .starts_with("cancelled:"));
+    save_stored(&scope.0, &owner).unwrap();
+    let mut rotated = owner.clone();
+    rotated.token = "c".repeat(43);
+    save_stored(&scope.0, &rotated).unwrap();
+    assert!(validate_oauth_owner(&attempt).is_err());
+    for provider in ["github", "linuxdo", "linuxsb"] {
+        validate_oauth_provider(provider).unwrap();
+    }
+    for provider in ["email", "../github", "https://example.com", "__proto__"] {
+        assert!(validate_oauth_provider(provider).is_err());
+    }
+}
 
 #[tokio::test(flavor = "current_thread")]
 async fn cloud_sync_cannot_commit_after_logout_or_account_switch() {
@@ -36,9 +79,9 @@ async fn cloud_sync_cannot_commit_after_logout_or_account_switch() {
     assert!(!committed.get());
 }
 
-struct TestScope(Scope);
+pub(super) struct TestScope(pub(super) Scope);
 impl TestScope {
-    fn new(base: &str) -> Self {
+    pub(super) fn new(base: &str) -> Self {
         Self(Scope {
             env: "production".into(),
             base: base.into(),
@@ -55,9 +98,11 @@ impl Drop for TestScope {
     fn drop(&mut self) {
         let _ = clear_stored(&self.0);
         let _ = clear_stored(&self.staging());
+        let _ = clear_saved_login(&self.0);
+        let _ = clear_saved_login(&self.staging());
     }
 }
-fn account(id: &str) -> Account {
+pub(super) fn account(id: &str) -> Account {
     Account {
         id: id.into(),
         display_name: "synthetic".into(),
@@ -67,7 +112,7 @@ fn account(id: &str) -> Account {
         updated_at: "2026-01-01T00:00:00Z".into(),
     }
 }
-fn stored(scope: &Scope, id: &str) -> StoredSession {
+pub(super) fn stored(scope: &Scope, id: &str) -> StoredSession {
     StoredSession {
         api_env: scope.env.clone(),
         token: "a".repeat(43),
@@ -77,7 +122,7 @@ fn stored(scope: &Scope, id: &str) -> StoredSession {
         contributor_bound: false,
     }
 }
-fn mock_server(
+pub(super) fn mock_server(
     replies: Vec<(u16, Value)>,
 ) -> (String, std::thread::JoinHandle<Vec<(String, Value)>>) {
     mock_server_auth(replies, true)
@@ -618,6 +663,8 @@ async fn environment_round_trip_invalidates_old_email_and_oauth_without_deleting
         scope: scope.0.clone(),
         cancelled: AtomicBool::new(false),
         generation: old_generation,
+        provider: "github".into(),
+        link_owner: None,
     });
     *OAUTH.lock().unwrap() = Some(attempt.clone());
     invalidate_environment_intent().unwrap();
@@ -637,4 +684,38 @@ async fn environment_round_trip_invalidates_old_email_and_oauth_without_deleting
         load_stored(&scope.0).unwrap().unwrap().account.id,
         "existing-account"
     );
+}
+
+#[test]
+fn saved_login_isolates_environments_verifies_email_and_syncs_security_updates() {
+    let scope = TestScope::new("https://example.com");
+    let staging = scope.staging();
+
+    assert!(load_saved_login(&scope.0).unwrap().is_none());
+    save_saved_login(&scope.0, "User@Example.com", "synthetic-secret-1").unwrap();
+    assert!(load_saved_login(&staging).unwrap().is_none());
+
+    // Case-insensitive email match resolves stored password; another email is rejected.
+    let resolved = resolve_login_password(&scope.0, "user@example.com", None, Some(true)).unwrap();
+    assert_eq!(resolved, "synthetic-secret-1");
+    assert!(resolve_login_password(&scope.0, "other@example.com", None, Some(true)).is_err());
+
+    // Password & email updates keep matching saved login in sync without touching other accounts.
+    sync_saved_login_after_password_change(&scope.0, "other@example.com", "ignored-secret");
+    assert_eq!(
+        load_saved_login(&scope.0).unwrap().unwrap().password,
+        "synthetic-secret-1"
+    );
+    sync_saved_login_after_password_change(&scope.0, "user@example.com", "synthetic-secret-2");
+    assert_eq!(
+        load_saved_login(&scope.0).unwrap().unwrap().password,
+        "synthetic-secret-2"
+    );
+    sync_saved_login_after_email_change(&scope.0, "user@example.com", "renamed@example.com");
+    let updated = load_saved_login(&scope.0).unwrap().unwrap();
+    assert_eq!(updated.email, "renamed@example.com");
+    assert_eq!(updated.password, "synthetic-secret-2");
+
+    clear_saved_login(&scope.0).unwrap();
+    assert!(load_saved_login(&scope.0).unwrap().is_none());
 }

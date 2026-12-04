@@ -5,7 +5,7 @@ import ts from "typescript";
 
 const source = await readFile(new URL("./authLifecycle.ts", import.meta.url), "utf8");
 const output = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.ESNext } }).outputText;
-const { createAuthLifecycle, createOAuthAttemptGuard } = await import(`data:text/javascript;base64,${Buffer.from(output).toString("base64")}`);
+const { createAuthLifecycle, createOAuthAttemptGuard, createAuthInvalidationGuard } = await import(`data:text/javascript;base64,${Buffer.from(output).toString("base64")}`);
 
 const session = (apiEnv = "production", id = "first") => ({ apiEnv, expiresAt: "2099-01-01T00:00:00Z", account: { id, status: "ACTIVE" } });
 const deferred = () => {
@@ -356,4 +356,31 @@ test("expired sessions are cleared instead of being automatically renewed", asyn
   await auth.refreshIfNeeded("production");
   assert.equal(auth.current(), null);
   assert.equal(refreshes, 0);
+});
+
+test("native invalidation during an account mutation is reported once when the mutation finishes", () => {
+  const guard = createAuthInvalidationGuard(session());
+  const context = { apiEnv: "production", pending: true, loggingOut: false };
+  assert.equal(guard.observe(null, context), false);
+  assert.equal(guard.observe(null, { ...context, pending: false }), true);
+  assert.equal(guard.observe(null, { ...context, pending: false }), false);
+});
+
+test("a successful newer login clears a deferred old account invalidation", () => {
+  const guard = createAuthInvalidationGuard(session());
+  const context = { apiEnv: "production", pending: true, loggingOut: false };
+  guard.observe(null, context);
+  assert.equal(guard.observe(session("production", "new-account"), { ...context, pending: false }), false);
+  assert.equal(guard.observe(session("production", "new-account"), { ...context, pending: false }), false);
+});
+
+test("logout, environment changes and disabled login discard deferred invalidations", () => {
+  for (const transition of ["logout", "environment", "disabled"]) {
+    const guard = createAuthInvalidationGuard(session());
+    const context = { apiEnv: "production", pending: true, loggingOut: false };
+    guard.observe(null, context);
+    if (transition === "disabled") guard.reset();
+    else assert.equal(guard.observe(null, { ...context, loggingOut: transition === "logout", apiEnv: transition === "environment" ? "staging" : "production" }), false);
+    assert.equal(guard.observe(null, { ...context, pending: false }), false);
+  }
 });

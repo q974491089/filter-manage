@@ -2066,7 +2066,7 @@ pub fn add_process_rule(rule: ProcessRule) -> Result<(), String> {
         return Err("进程名不能为空".into());
     }
     config::update_app_settings(|settings, presets| {
-        if !presets.iter().any(|p| p.name == rule.config_name) {
+        if rule.config_name != "__default__" && !presets.iter().any(|p| p.name == rule.config_name) {
             return Err(format!("Config '{}' not found", rule.config_name));
         }
         let lower = rule.process_name.to_lowercase();
@@ -2084,7 +2084,10 @@ pub fn update_process_rule(rule: ProcessRule) -> Result<(), String> {
         return Err("进程名不能为空".into());
     }
 
-    config::update_app_settings(|settings, _| {
+    config::update_app_settings(|settings, presets| {
+        if rule.config_name != "__default__" && !presets.iter().any(|p| p.name == rule.config_name) {
+            return Err(format!("Config '{}' not found", rule.config_name));
+        }
         if let Some(existing) = settings.process_rules.iter_mut().find(|r| r.id == rule.id) {
             *existing = rule;
             Ok(())

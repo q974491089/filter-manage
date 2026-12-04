@@ -34,7 +34,10 @@ export function isClientFeatureEnabled(
   key: typeof FEATURE_CLIENT_LOGIN | typeof FEATURE_CLOUD_SYNC,
   isDev: boolean,
 ): boolean {
-  return isDev || flags[key] === true;
+  if (typeof flags[key] === "boolean") {
+    return flags[key];
+  }
+  return isDev;
 }
 
 export interface FeatureFlagsState {

@@ -20,6 +20,7 @@ import {
 } from "../lib/builtinPreview";
 import { Icon } from "./Icon";
 import { useModalAccessibility } from "../hooks/useModalAccessibility";
+import SharedAvatar from "./SharedAvatar";
 
 interface ImportShareModalProps {
   open: boolean;
@@ -224,9 +225,12 @@ export default function ImportShareModal({
     try {
       const item = await getShare(slug);
       if (!item) {
-        // 404 时点明当前接口环境：分享是环境作用域的，预发创建的在线上查不到
-        const envLabel = serverEnv().apiEnv === "staging" ? "预发" : "线上";
-        setError(`分享不存在或已被撤销（当前接口环境：${envLabel}）`);
+        // 404 时仅开发构建点明当前接口环境：分享是环境作用域的，预发创建的在线上查不到
+        const env = serverEnv();
+        const envHint = env.isDev
+          ? `（当前接口环境：${env.apiEnv === "staging" ? "预发" : "线上"}）`
+          : "";
+        setError(`分享不存在或已被撤销${envHint}`);
         return;
       }
       setShare(item);
@@ -523,11 +527,14 @@ export default function ImportShareModal({
                 </div>
               ) : null}
               <div className="p-md space-y-sm">
-                <div>
-                  <div className="font-title-sm text-title-sm text-on-surface">{share.title}</div>
-                  <div className="mt-1 text-[11px] text-on-surface-variant">
-                    {share.contributorName ? `由 ${share.contributorName} 分享 · ` : ""}
-                    {share.importCount} 次导入
+                <div className="flex items-center gap-sm">
+                  <SharedAvatar avatarId={share.avatarId} />
+                  <div className="min-w-0">
+                    <div className="font-title-sm text-title-sm text-on-surface">{share.title}</div>
+                    <div className="mt-1 text-[11px] text-on-surface-variant">
+                      {share.contributorName ? `由 ${share.contributorName} 分享 · ` : "匿名分享 · "}
+                      {share.importCount} 次导入
+                    </div>
                   </div>
                 </div>
                 {share.description ? (

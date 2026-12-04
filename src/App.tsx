@@ -13,7 +13,7 @@ import SaveModal from "./components/SaveModal";
 import UpdateModal from "./components/UpdateModal";
 import AboutModal from "./components/AboutModal";
 import DebugModeModal from "./components/DebugModeModal";
-import SettingsModal from "./components/SettingsModal";
+import SettingsModal, { type SettingsTab } from "./components/SettingsModal";
 import ClosePromptModal from "./components/ClosePromptModal";
 import AnnouncementBell from "./components/AnnouncementBell";
 import AnnouncementModal from "./components/AnnouncementModal";
@@ -23,7 +23,7 @@ import IccEffectPreviewModal from "./components/IccEffectPreviewModal";
 import AuthModal from "./components/AuthModal";
 import AccountMenu from "./components/AccountMenu";
 import MyInfoModal from "./components/MyInfoModal";
-import CloudSyncModal from "./components/CloudSyncModal";
+import CloudSyncNotice from "./components/CloudSyncNotice";
 import { Icon } from "./components/Icon";
 import { useUpdater } from "./hooks/useUpdater";
 import { useAnnouncements } from "./hooks/useAnnouncements";
@@ -32,16 +32,21 @@ import { useDisplayColorBackend } from "./hooks/useDisplayColorBackend";
 import { useClientAuth } from "./hooks/useClientAuth";
 import {
   FEATURE_PLAN_SHARE, FEATURE_NVIDIA_COLOR_BACKEND, FEATURE_CLIENT_LOGIN,
-  FEATURE_CLOUD_SYNC, FEATURE_ICC_MARKET_UPLOAD, isClientFeatureEnabled,
+  FEATURE_CLOUD_SYNC, isClientFeatureEnabled,
 } from "./lib/featureFlags";
+import {
+  cloudSyncCheckRemote,
+  cloudSyncGetAutoState,
+  type AutoSyncState,
+} from "./lib/cloudSync";
 import { normalizeColorSettings, type DisplayColorApplyResult } from "./lib/displayColor";
 import { parseShareSlug } from "./lib/share";
 import { ensureEnvReady, serverEnv, subscribeServerEnv } from "./lib/serverEnv";
 import {
-  authErrorMessage, authLogout, authLifecycle, authOwner, bindContributor,
-  isContributorConflict, isUnauthorizedError, isCancelledAuthError, type AuthSession,
+  authErrorMessage, authLogout, authLifecycle, authOwner,
+  isCancelledAuthError, type AuthSession,
 } from "./lib/auth";
-import { getContributorId } from "./lib/submissions";
+import { createAccountReauthenticationGuard, type AccountFormScope } from "./lib/accountSettings";
 import { debugNote, setDebugRecording } from "./lib/debug";
 import type { RgbScaleMode } from "./lib/rgbScale";
 
@@ -122,7 +127,7 @@ function App() {
   });
   const dark = themeMode === "system" ? systemDark : themeMode === "dark";
   const [showAboutModal, setShowAboutModal] = useState(false);
-  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
   const [iccEffectPreview, setIccEffectPreview] = useState<string | null>(null);
   const [iccEffectPreviewPath, setIccEffectPreviewPath] = useState<string | null>(null);
   const [iccEffectPreviewOpen, setIccEffectPreviewOpen] = useState(false);
@@ -156,17 +161,16 @@ function App() {
   const cloudSyncEnabled = clientLoginEnabled && isClientFeatureEnabled(featureFlags.state.flags, FEATURE_CLOUD_SYNC, clientDevEntry);
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [showMyInfoModal, setShowMyInfoModal] = useState(false);
-  const [showCloudSyncModal, setShowCloudSyncModal] = useState(false);
+  const reauthentication = useRef(createAccountReauthenticationGuard());
+  const [myInfoAfterLogin, setMyInfoAfterLogin] = useState<AccountFormScope | null>(null);
   const [iccRefreshKey, setIccRefreshKey] = useState(0);
-  const [bindingIssue, setBindingIssue] = useState<{ kind: "conflict" | "retry"; message: string } | null>(null);
-  const [bindingPending, setBindingPending] = useState(false);
-  const bindingAttempt = useRef(0);
-  const bindingFlight = useRef<string | null>(null);
+  const [cloudAutoState, setCloudAutoState] = useState<AutoSyncState | null>(null);
   const { session, pending: authPending } = useClientAuth({
     enabled: clientLoginEnabled,
     onInvalidated: () => {
+      reauthentication.current.cancel();
+      setMyInfoAfterLogin(null);
       setShowMyInfoModal(false);
-      setShowCloudSyncModal(false);
       setShowAuthModal(true);
       showToast("error", "登录状态已失效，请重新登录");
     },
@@ -174,23 +178,51 @@ function App() {
   });
 
   useEffect(() => {
-    bindingAttempt.current++;
-    bindingFlight.current = null;
-    setBindingIssue(null);
-    setBindingPending(false);
     setShowMyInfoModal(false);
-    setShowCloudSyncModal(false);
   }, [session?.account.id, session?.apiEnv]);
 
+  // 登录后轻量检查云端差异并订阅云同步状态事件，供主界面右上角非阻塞通知卡片使用
   useEffect(() => {
-    if (!clientLoginEnabled) { setShowAuthModal(false); setShowMyInfoModal(false); }
-    if (!cloudSyncEnabled || authPending) setShowCloudSyncModal(false);
-  }, [clientLoginEnabled, cloudSyncEnabled, authPending]);
+    if (!cloudSyncEnabled || authPending || !session || session.apiEnv !== serverEnv().apiEnv) {
+      setCloudAutoState(null);
+      return;
+    }
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void listen<AutoSyncState>("cloud-sync-auto-state", (event) => {
+      if (active) setCloudAutoState(event.payload);
+    }).then((fn) => {
+      if (active) unlisten = fn;
+      else fn();
+    });
+    void cloudSyncGetAutoState()
+      .then((state) => {
+        if (active) setCloudAutoState(state);
+      })
+      .catch(() => {});
+    void cloudSyncCheckRemote().catch(() => {});
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, [cloudSyncEnabled, authPending, session?.account.id, session?.apiEnv]);
+
+  useEffect(() => {
+    if (!myInfoAfterLogin || authPending || !session || session.apiEnv !== serverEnv().apiEnv ||
+        session.apiEnv !== myInfoAfterLogin.apiEnv || session.account.id !== myInfoAfterLogin.accountId) return;
+    setShowMyInfoModal(true);
+    setMyInfoAfterLogin(null);
+  }, [myInfoAfterLogin, session?.account.id, session?.apiEnv, authPending]);
+
+  useEffect(() => {
+    if (!clientLoginEnabled) { reauthentication.current.cancel(); setMyInfoAfterLogin(null); setShowAuthModal(false); setShowMyInfoModal(false); }
+  }, [clientLoginEnabled]);
 
   useEffect(() => subscribeServerEnv(() => {
+    reauthentication.current.cancel();
+    setMyInfoAfterLogin(null);
     setShowAuthModal(false);
     setShowMyInfoModal(false);
-    setShowCloudSyncModal(false);
   }), []);
 
   /** 手动打开导入弹窗：不带预填 slug */
@@ -622,11 +654,30 @@ function App() {
 
   const handleAuthLoggedIn = useCallback((loggedIn: AuthSession) => {
     if (loggedIn.apiEnv !== serverEnv().apiEnv || authLifecycle.current()?.account.id !== loggedIn.account.id) return;
+    const destination = reauthentication.current.complete(loggedIn);
     setShowAuthModal(false);
+    if (destination) setMyInfoAfterLogin(destination);
+  }, []);
+
+  const handleAccountReauthenticate = useCallback(() => {
+    const current = authLifecycle.current();
+    if (!current || current.apiEnv !== serverEnv().apiEnv) return;
+    reauthentication.current.begin(current.apiEnv);
+    setMyInfoAfterLogin(null);
+    setShowMyInfoModal(false);
+    setShowAuthModal(true);
+  }, []);
+
+  const handleAccountSessionUpdated = useCallback((updated: AuthSession) => {
+    const current = authLifecycle.current();
+    if (updated.apiEnv !== serverEnv().apiEnv || current?.apiEnv !== updated.apiEnv || current.account.id !== updated.account.id) return;
+    setIccRefreshKey((value) => value + 1);
   }, []);
 
   const handleAuthLogout = useCallback(async () => {
     if (!authOwner()) return;
+    reauthentication.current.cancel();
+    setMyInfoAfterLogin(null);
     const env = serverEnv().apiEnv;
     const pendingLogout = authLogout();
     const generation = authLifecycle.generation();
@@ -634,36 +685,9 @@ function App() {
       await pendingLogout;
       if (serverEnv().apiEnv !== env || authLifecycle.generation() !== generation + 1) return;
       setShowMyInfoModal(false);
-      setShowCloudSyncModal(false);
       showToast("success", "已退出登录");
     } catch (error) {
       if (serverEnv().apiEnv === env && authLifecycle.isCurrent(generation) && !isCancelledAuthError(error)) showToast("error", authErrorMessage(error));
-    }
-  }, [showToast]);
-
-  const bindLegacySubmissions = useCallback(async () => {
-    const owner = authOwner();
-    const loggedIn = authLifecycle.current();
-    if (!owner || !loggedIn || bindingFlight.current === owner) return;
-    const attempt = ++bindingAttempt.current;
-    bindingFlight.current = owner;
-    const isCurrent = () => attempt === bindingAttempt.current && owner === authOwner();
-    setBindingPending(true);
-    setBindingIssue(null);
-    try {
-      const contributorId = await getContributorId();
-      if (!isCurrent()) return;
-      await bindContributor(contributorId, loggedIn.account.displayName);
-      if (isCurrent()) showToast("success", "本机旧投稿已关联到当前账号");
-    } catch (error) {
-      if (!isCurrent() || isUnauthorizedError(error) || isCancelledAuthError(error)) return;
-      const conflict = isContributorConflict(error);
-      const message = conflict ? "旧投稿属于其他账号，未关联到当前账号。新投稿会归当前账号。" : "旧投稿暂未关联，可在这里重新尝试。";
-      setBindingIssue({ kind: conflict ? "conflict" : "retry", message });
-      debugNote(`bind-contributor: ${authErrorMessage(error)}`);
-    } finally {
-      if (bindingFlight.current === owner) bindingFlight.current = null;
-      if (isCurrent()) setBindingPending(false);
     }
   }, [showToast]);
 
@@ -1472,28 +1496,32 @@ function App() {
             closeDetail={ann.closeDetail}
           />
 
-          <AccountMenu
-            session={session}
-            loginEnabled={clientLoginEnabled}
-            cloudSyncEnabled={cloudSyncEnabled}
-            authPending={authPending}
-            onOpenLogin={() => setShowAuthModal(true)}
-            onOpenMyInfo={() => setShowMyInfoModal(true)}
-            onOpenCloudSync={() => session ? setShowCloudSyncModal(true) : setShowAuthModal(true)}
-            onLogout={() => void handleAuthLogout()}
-          />
-
-          <div aria-hidden="true" className="w-px h-6 shrink-0 bg-outline-variant/30 mx-sm" />
-
           <button
             data-name="settings-button"
-            onClick={() => setShowSettingsModal(true)}
+            onClick={() => setSettingsTab("general")}
             className="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-primary/10 hover:text-primary transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
             title="设置"
             aria-label="设置"
           >
             <Icon name="settings" className="text-[20px]" />
           </button>
+
+          {(clientLoginEnabled || Boolean(session)) && (
+            <>
+              <div aria-hidden="true" className="w-px h-6 shrink-0 bg-outline-variant/30 mx-sm" />
+
+              <AccountMenu
+                session={session}
+                loginEnabled={clientLoginEnabled}
+                cloudSyncEnabled={cloudSyncEnabled}
+                authPending={authPending}
+                onOpenLogin={() => setShowAuthModal(true)}
+                onOpenMyInfo={() => setShowMyInfoModal(true)}
+                onOpenCloudSync={() => setSettingsTab("cloud")}
+                onLogout={() => void handleAuthLogout()}
+              />
+            </>
+          )}
 
         </div>
       </header>
@@ -1527,6 +1555,25 @@ function App() {
         </div>
       )}
 
+      {/* 云同步差异非阻塞通知卡片（打开设置→云同步面板时自动隐藏，避免重复提示） */}
+      <CloudSyncNotice
+        key={session ? `${session.apiEnv}:${session.account.id}` : "anon"}
+        visible={
+          cloudSyncEnabled &&
+          !authPending &&
+          !!session &&
+          session.apiEnv === serverEnv().apiEnv &&
+          settingsTab !== "cloud"
+        }
+        divergence={cloudAutoState?.divergence ?? null}
+        includeAutomation={cloudAutoState?.includeAutomation ?? true}
+        onRestored={async () => {
+          await handleCloudRestored(() => true);
+        }}
+        onOpenDetails={() => setSettingsTab("cloud")}
+        showToast={showToast}
+      />
+
       {/* Main Content — 三列等高，底部卡片底边对齐 */}
       <main data-name="main-content" className="pt-16 h-screen overflow-hidden">
         <div className="grid grid-cols-12 h-full gap-md p-md items-stretch">
@@ -1540,6 +1587,8 @@ function App() {
               disabled={colorActionBusy || emergencyColorRecovery}
               onWriteBusyChange={setProfileWritePending}
               onWriteFinished={() => void displayColor.refresh()}
+              configs={configs}
+              onIccDeleted={() => void refreshConfigs()}
             />
           </div>
           <div data-name="adjuster-panel" className="col-span-5 flex flex-col min-h-0 h-full overflow-hidden">
@@ -1656,8 +1705,10 @@ function App() {
       />
 
       <SettingsModal
-        open={showSettingsModal}
-        onClose={() => setShowSettingsModal(false)}
+        open={settingsTab !== null}
+        activeTab={settingsTab ?? "general"}
+        onTabChange={setSettingsTab}
+        onClose={() => setSettingsTab(null)}
         configs={configs}
         showToast={showToast}
         themeMode={themeMode}
@@ -1666,19 +1717,25 @@ function App() {
         monitorNames={monitorNames}
         onRenameMonitor={setMonitorName}
         onShowAbout={() => {
-          setShowSettingsModal(false);
+          setSettingsTab(null);
           setShowAboutModal(true);
         }}
         onApiEnvChanged={() => {
           setShowAuthModal(false);
           setShowMyInfoModal(false);
-          setShowCloudSyncModal(false);
         }}
+        cloudSyncEnabled={cloudSyncEnabled}
+        session={session}
+        authPending={authPending}
+        onOpenLogin={() => setShowAuthModal(true)}
+        onCloudRestored={handleCloudRestored}
       />
 
       <AuthModal
         open={clientLoginEnabled && showAuthModal}
-        onClose={() => setShowAuthModal(false)}
+        initialEmailMode="login"
+        reauthenticate={reauthentication.current.pending()}
+        onClose={() => { reauthentication.current.cancel(); setMyInfoAfterLogin(null); setShowAuthModal(false); }}
         showToast={showToast}
         onLoggedIn={handleAuthLoggedIn}
       />
@@ -1688,25 +1745,17 @@ function App() {
           open={showMyInfoModal}
           onClose={() => setShowMyInfoModal(false)}
           session={session}
-          onOpenSettings={() => setShowSettingsModal(true)}
-          onOpenCloudSync={cloudSyncEnabled ? () => setShowCloudSyncModal(true) : undefined}
-          bindingIssue={bindingIssue}
-          bindingPending={bindingPending}
-          onRetryBinding={featureFlags.isEnabled(FEATURE_ICC_MARKET_UPLOAD) ? () => void bindLegacySubmissions() : undefined}
+          onSessionUpdated={handleAccountSessionUpdated}
+          onReauthenticate={handleAccountReauthenticate}
+          showToast={showToast}
+          onOpenSettings={() => setSettingsTab("general")}
         />
       ) : null}
-
-      <CloudSyncModal
-        open={showCloudSyncModal}
-        enabled={cloudSyncEnabled}
-        session={session}
-        onClose={() => setShowCloudSyncModal(false)}
-        onRestored={handleCloudRestored}
-      />
 
       <SharePlanModal
         open={shareConfigName !== null}
         config={shareConfig}
+        session={session}
         onClose={() => setShareConfigName(null)}
         showToast={showToast}
         onShared={(slug) => handledShareSlugsRef.current.add(slug)}

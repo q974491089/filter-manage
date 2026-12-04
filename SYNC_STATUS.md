@@ -1,3 +1,23 @@
+【文档已完成同步更新】2026-12-04 — 登录与云同步上线前全量加固：新增未登录邮箱找回密码（`POST /api/market/auth/email/reset/send-code` 与 `reset-password`、独立 `email_reset_codes` 表、Rust `auth_send_password_reset_code` / `auth_reset_email_password` 与前端「忘记密码？」流程）、登录勾选文案改为「记住密码」；打通 `client_login` / `cloud_sync` 远程开关闭环（前端隐藏 `AccountMenu` + Rust `features.rs` 门控与取消任务）；云同步新增按账号限流（429）与未提交计划上限（10）、按账号隔离自动同步开关、双指纹防误差异、飞行中关闭保游标、启动去重、`CloudSyncNotice` 覆盖二次确认与 401 同步、恢复容错 `validate_manifest_core`、OpenResty `client_max_body_size 4m`；修复 `ipLimiter` 按窗口裁剪、OAuth 回调统一 `no-store`/HTML 错误页、OAuth 绑定 401 失效同步、`account.rs` 安全白名单错误细分、认证记录定时清理及管理端 `linuxdo`/`linuxsb` 支持。真实 QQ/Gmail 验证码与 GitHub 授权已由用户手测通过。client-auth.md、cloud-sync.md 已同步。
+
+【文档已完成同步更新】2026-12-02 — 云同步重构为 v2 协议并支持自动云同步：Worker（9ce252a8）补齐旧公开桶转存私有桶 `R2_SYNC`；Go market（同镜像 57c19830ce93，预发+线上已部署验通）新增 `cloud_sync_objects`、`GET /sync/status`（ETag/304）、单入口 `POST /sync/push` 快慢路径、`syncAutomation=false` 保留云端规则、批量 `POST /sync/download-tokens` 与 24h 计划清理；客户端迁入「设置 → 云同步」页签（文案统一「云同步」、移除独立弹窗与正式版环境标签），新增 Rust 8 秒防抖自动同步引擎、本地游标与首开基线保护（新增 `cloud_sync_get_auto_state` / `cloud_sync_set_auto_config` / `cloud_sync_check_remote`）。cloud-sync.md、config.md 与 README 已同步。
+
+【文档已完成同步更新】2026-12-01 — 新增 `cleanup_orphan_bindings` 命令并在 `save_app_settings` / `delete_config` / `rename_config` / `bind_shortcut` / `init_shortcuts` / `update_process_rule` 全面禁止孤儿绑定，设置页进入「快捷键」Tab 自动检测清理并提示；旧配置迁移改用内容特征白名单；云备份预发/线上 market 及 Worker（R2_SYNC）已完成部署。config.md、cloud-sync.md 与 README 已同步。
+
+【文档已完成同步更新】2026-11-30 — 客户端 OAuth 浏览器回执采用「授权成功」和「关闭页面」，配色按用户要求统一 admin/分享面板的 Web 紫色品牌：浅色 #7c3aed 白字、深色 #a78bfa 深色字，确认图标及焦点环统一紫色，卡片/淡紫背景参考分享页。DESIGN.md、client-auth 契约及 README 已同步，适配窄屏与减少动态效果；登录/绑定最终结果以客户端为准。需完整重启开发客户端后重新授权，正式安装包未发布。
+
+【文档已完成同步更新】2026-11-29 — 线上 market 已提升预发同一镜像 ee820a0a0dd6（oauth-binding-prod-20261129），个人资料/邮箱密码安全/GitHub 绑定及分享 avatarId 服务端生效。生产库备份与原业务数据指纹验证通过；36 项线上检查通过，临时账号/身份/会话/state/票据已清理。生产 API/admin 及全部预发容器保持原样，Linux DO/SB 未启用；真实 GitHub 授权待用户手测，官网和正式客户端安装包未发布。发布记录/备份/回退方案保留服务器本机，market 临时关闭 Watchtower 覆盖。
+
+【文档已完成同步更新】2026-11-29 — GitHub 显式绑定接口已发布预发 market oauth-binding-20261129，复用既有 GitHub 应用和 callback；43 项部署后联调通过，临时账号/身份/会话/state/票据已清理。客户端 129 回归、构建及 Go 远程隔离测试/vet 通过；生产和其他预发容器未变化。Linux DO/SB 未启用，真实 GitHub 授权待用户手测，正式安装包未发布；未启动本地应用或操作桌面。
+
+【文档已完成同步更新】2026-11-28 — 分享新增内置 avatarId，12 张头像及 catalog/署名/许可共 16 个对象已预上传 R2 并逐文件 SHA-256 验证；预发 market/admin 已部署 share-avatar-20261128，公网创建/读取/非法输入校验通过，临时分享已清理。分享/client-auth 契约、README 与 API share-avatars 文档已同步；自定义头像仍仅本地，生产服务和客户端安装包未发布。预发使用版本镜像/compose override 临时关闭 Watchtower 自动覆盖，标准 rollout 可恢复。
+
+【文档已完成同步更新】2026-11-25 — 个人资料与账号安全服务端快照 3d7c9452 已部署既有预发 API/market；58 项公网 HTTP/独立预发数据库联调检查通过，临时账号、身份、会话及验证码已清理，未发真实邮件。两份 client-auth 契约与 README 已同步部署、缓存 504/Watchtower 落地证据及客户端重启说明；线上服务/数据库未操作，正式客户端和云同步仍未发布。
+
+【文档已完成同步更新】2026-11-24 — 个人资料与账号安全三端源码已接入，环境展示移除、昵称编辑、邮箱绑定/验证/更换、首次设密码/改密码、共享冷却和安全会话轮换已完成验证。两份 client-auth 契约、README、handoff 与环境变量模板已同步；远程 API/userauth 及原生/前端验证通过，全量 Go 的 3 项既有 cloudsync 失败已注明。新接口和客户端尚未部署/发布。
+
+【文档已完成同步更新】2026-11-24 — 线上 market 已补齐 GitHub OAuth 运行配置并重建容器，镜像未变化；线上/预发 providers 及 GitHub start 跳转通过，真实账号授权与票据兑换尚未实测。两份 client-auth 契约、README 与 API 环境变量模板已同步。
+
 【文档已完成同步更新】2026-11-20 — 登录安全生命周期已迁回，云同步一期的手动方案/全部有效 ICC 备份、去重/持有证明、revision 冲突及本地合并恢复完成开发；客户端/Go/Worker 本地测试与跨组件联调通过。cloud-sync/client-auth/config/share 契约和 README 已同步，未部署真实云端服务或发布安装包。
 
 【文档已完成同步更新】2026-08-02 — 保存流程重构（更新方案/另存为/保存方案三态 + 当前方案不可删除 + 另存为禁重名）与公告 Markdown 外链（AnnouncementMarkdown + plugin-opener）已随 v0.4.0 迭代记录补登记；.docs/README.md 已同步，领域语言见 CONTEXT.md
