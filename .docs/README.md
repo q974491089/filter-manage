@@ -1,5 +1,149 @@
 # Agent 内部文档
 
+### v0.7.0 — 2026-12-04 · 账号登录、云同步 v2、ICC 快捷删除与功能开关全栈门控
+
+本版本正式发布安全客户端账号体系（邮箱验证码注册/登录/找回密码、GitHub/OAuth 绑定、个人资料与本机头像）、云同步 v2（含自动云同步、冲突保护、恢复前本地备份）、ICC 快捷删除、内置分享头像，以及 `client_login` / `cloud_sync` 前后端 + 服务端三层功能开关硬门控。
+
+| 类型 | 端 | 说明 | 涉及文件 | 文档 |
+|------|----|------|---------|------|
+| 新功能 | 客户端前后端 + Go market | 完整安全登录与个人中心：邮箱验证码注册/登录、未登录邮箱验证码找回密码、GitHub/Linux DO/Linux SB OAuth 登录与账号绑定、昵称/邮箱/密码修改、本机加密「记住密码」与 12 款内置/本地自定义头像；Bearer 令牌仅存 Windows 凭据管理器与 Rust，前端按状态机防竞态 | `auth.rs`, `account.rs`, `auth_callback.html`, `AuthModal.tsx`, `MyInfoModal.tsx`, `AccountMenu.tsx`, `AccountConnections.tsx`, `AvatarPicker.tsx`, `useClientAuth.ts`, `useAccountSettings.ts`, `authLifecycle.ts`, API `internal/userauth/*`, `internal/api/oauth.go`, `internal/api/account_settings.go` | [client-auth.md](./api/client-auth.md) |
+| 新功能 | 客户端前后端 + Go market + Worker | 云同步 v2 与自动云同步：内嵌至「设置 → 云同步」，单入口 `push` 增量去重 + 4 并发 Worker 上传/下载（私有桶 `R2_SYNC` 兜底转存），支持 8 秒防抖自动同步、按 `(env, account_id)` 隔离双指纹游标与基线对齐、`409` 冲突自动暂停与右上角非阻断提示、恢复前自动保留最近 5 份本地备份、按账号同步限流与待提交计划上限 | `cloud_sync.rs`, `cloud_sync_model.rs`, `CloudSyncPanel.tsx`, `CloudSyncNotice.tsx`, `useCloudSync.ts`, `cloudSyncState.ts`, API `internal/cloudsync/*`, `internal/api/cloudsync.go`, `worker/src/sync.js` | [cloud-sync.md](./api/cloud-sync.md) |
+| 新功能 | 客户端前后端 | ICC 快捷删除：列表悬停非激活、非系统保护的 `.icc`/`.icm` 文件即可弹窗确认删除；后端 `delete_icc_profile` 严格白名单拦截路径穿越与系统默认配置（sRGB/RSWOP），按 `store -> icc` 锁序删除并自动解除关联方案引用与通知自动同步 | `icc.rs`, `ProfileList.tsx`, `lib.rs` | [icc.md](./api/icc.md) |
+| 新功能 | 客户端前后端 + 官网 + API + Admin | 分享方案支持挑选 12 款内置头像（仅传 `avatarId` 白名单，R2 托管静态图），导入预览、官网分享页与管理后台同步展示 | `SharePlanModal.tsx`, `ShareAvatarPicker.tsx`, `SharedAvatar.tsx`, `ImportShareModal.tsx`, `shareAvatars.ts`, `public/avatars/*`, `docs/public/share-landing.*`, API `internal/share/*` | [share.md](./api/share.md) |
+| 新功能 | 客户端前后端 + Go market | 功能开关三层硬门控：`client_login`（父）与 `cloud_sync`（子）联动，前端/Rust 在开发与正式构建均尊重远程显式 `false` 并支持窗口切回 10 秒节流刷新；Go `cmd/market` 读取共享 `feature_flags`（3 秒缓存、DB 故障 fail-closed）对未开启功能返回 `503 feature_disabled`（OAuth 回调返回 503 HTML），关闭登录时市场投稿查询自动降级匿名 | `features.rs`, `featureFlags.ts`, `useFeatureFlags.ts`, `useClientAuth.ts`, `auth.rs`, `App.tsx`, API `internal/api/market_features.go`, `internal/api/market.go`, `cmd/market/main.go` | [client-auth.md](./api/client-auth.md), [cloud-sync.md](./api/cloud-sync.md) |
+| 修复 | 客户端前后端 | 禁止孤儿快捷键与进程规则绑定：根因为方案删除或重命名后前端回写过期 `settings` 导致旧方案名残留并阻断云同步；后端 `prune_orphan_bindings` / `cleanup_orphan_bindings` 在写入、启停及进入「设置 → 快捷键」时自动清理失效绑定，并改用内容白名单迁移旧配置 | `config.rs`, `shortcut.rs`, `process_watcher.rs`, `ConfigManager.tsx`, `SettingsModal.tsx` | [config.md](./api/config.md) |
+| 修复 | 客户端后端 + Go market | 审计 P0/P1/P2 收敛：修复云同步 `include_automation` ON→OFF 假分歧及关闭自动同步丢失在途提交游标；修复 OAuth 绑定 401 会话清理与回调 `Cache-Control: no-store` / 品牌错误页；修复 Go `ipLimiter` 多窗口清理误判；为 `openresty-site*.conf` 的 `/api/market/` 补齐 `client_max_body_size 4m` | `cloud_sync.rs`, `auth.rs`, `account.rs`, `CloudSyncNotice.tsx`, API `userauth/service.go`, `api/oauth.go`, Admin `deploy/openresty-site*.conf` | [client-auth.md](./api/client-auth.md), [cloud-sync.md](./api/cloud-sync.md) |
+| 改进 | 客户端前后端 | 顶栏「设置」按钮独立回退至工具组，与账号头像菜单分离；内置 OAuth 浏览器回执页统一紫色品牌并支持深浅色；账户安全报错改为静态中文白名单映射 | `App.tsx`, `AccountMenu.tsx`, `auth_callback.html`, `account.rs` | [client-auth.md](./api/client-auth.md) |
+
+验证：API Go 全包 `go vet` / `go test ./... -count=1` 通过；Worker 116 项测试通过；Admin `tsc` / `vitest`（31 项）/ `npm ci --dry-run` 通过；客户端 Rust `cargo check --all-targets` 零警告、`cargo test --lib -- --test-threads=1`（208 通过、2 忽略）、前端 `tsc --noEmit` / `node --test`（131 项）/ `npm run build` / `npm ci --dry-run` 全部通过。
+
+### 架构重构与新功能 — 2026-12-02 · 云同步 v2 重构、设置内嵌与自动云同步
+
+完成云同步端到端重构与自动同步落地，消除一期重复 Worker `HEAD`、两段式冗余写入、串行恢复与未勾规则静默清空问题，并将入口迁入设置侧栏：
+- **Worker（`worker/src/sync.js`）**：`upload` 与 `prove` 命中旧公开桶 `R2` 时自动转存一份至私有桶 `R2_SYNC`，确保私有云同步备份免疫公开市场删除。116 项测试通过，已部署版本 `9ce252a8-b9f0-42e8-a594-7a990dba2392`。
+- **Go Market 服务端（`internal/cloudsync/*`、`api/cloudsync.go`、`cmd/market/main.go`）**：新增全局不可变对象索引表 `cloud_sync_objects`；新增轻量 `GET /api/market/sync/status`（~120B + `ETag`/`304`）；合并为单入口 `POST /api/market/sync/push`（已有 ICC 走 1 RTT 快路径、0 Worker 请求、0 `upload_plans` 写入；新增 ICC 走 `KnownObjects` + 6 并发 `HEAD` 增量路径）；`syncAutomation=false` 保留云端已有快捷键与进程规则并自动剔除已删方案引用；`Commit` 信任 Worker HMAC 回执取消二次冗余 `HEAD`；新增批量 `POST /api/market/sync/download-tokens` 与 24 小时旧计划定时清理器。Go 全包测试与 `vet` 通过，同镜像 `57c19830ce93` 已依次完成预发端到端验证并推广至线上。
+- **客户端 Rust 与前端（`cloud_sync.rs`、`auth.rs`、`config.rs`、`icc.rs`、`CloudSyncPanel.tsx`、`SettingsModal.tsx`）**：接入 v2 协议与 4 并发 Worker 上传/下载；新增 `AppSettings.cloud_auto_sync` / `cloud_sync_automation`、按 `(env, account_id)` 隔离的本地游标 `cloud-sync-cursor.json`、Rust 8 秒防抖（30 秒上限）自动同步引擎、首次开启基线对齐保护（`alignment_required`）、`409` 冲突自动暂停、启动轻检测远端更新提醒与恢复前备份自动保留最近 5 份。前端「云端备份」文案统一为「云同步」，内嵌至「设置 → 云同步」页签，保留头像菜单快捷入口并移除独立 `CloudSyncModal`；隐藏正式版环境标签（`CloudSyncModal`/`ImportShareModal`）。
+
+验证：Worker 116 项测试通过；Go 全包测试与 `go vet` 通过；预发真实数据库 + Worker 端到端全链路验证通过，线上库前后行数一致与公网 `401` 验证通过；Rust `cargo check --all-targets --locked` 零警告、`cloud_sync`（49 项）与 `config::`（6 项）单测通过；前端 `tsc --noEmit`、`npm run build` 及 117 项 Node 单测全部通过。契约见 [cloud-sync.md](./api/cloud-sync.md)。
+
+### 缺陷修复 — 2026-12-01 · 禁止孤儿绑定、快捷键页自动清理与旧配置白名单迁移
+
+修复方案重命名/绑定快捷键后把孤儿绑定写回 `app.json` 导致热键占用与云备份校验失败的问题，并补齐清理闭环：
+- 后端 [config.rs](../src-tauri/src/config.rs) 新增 `prune_orphan_bindings` 与 IPC `cleanup_orphan_bindings`：`save_app_settings` 写入前强制剔除孤儿快捷键/进程规则/托盘方案并去重快捷键；`delete_config` / `rename_config` 同步注销或重注册系统全局热键并重订进程监听；`init_shortcuts` 启动时自动清理历史残留；`update_process_rule` 校验目标方案存在；`migrate_legacy_files` 改用内容特征白名单 + `app.json` 存在即跳过，消除 `feature-flags.json` 误报。
+- 前端 [ConfigManager.tsx](../src/components/ConfigManager.tsx) 重命名方案后同步更新本地 `settings` 引用再保存；[SettingsModal.tsx](../src/components/SettingsModal.tsx) 打开设置及进入「快捷键」Tab 时自动调用 `cleanup_orphan_bindings`，有清理时弹 Toast 提示，且 `bind_shortcut`/`unbind_shortcut` 后直接读取后端最新设置，不再以过期状态覆盖磁盘。
+- [cloud_sync_model.rs](../src-tauri/src/cloud_sync_model.rs) 拆分快捷键/进程规则的云备份校验报错文案，明确指出缺失方案名或重复绑定。
+
+验证：`npx tsc --noEmit` 通过；Windows `cargo check --all-targets --locked` 零警告通过；`cargo test --lib --locked config::`（6 项）与 `cloud_sync_model::`（37 项）共 43 项单元测试全部通过；`git diff --check` 无格式问题。未启动本地应用或桌面交互，重启 `tauri dev` 后生效。契约见 [config.md](./api/config.md#cleanup_orphan_bindings)。
+
+### 界面调整 — 2026-11-30 · 授权页统一 Web 紫色品牌
+
+用户明确授权页应沿用 admin 与分享面板的紫色视觉，将此前参考桌面主题的蓝色方案替换。浅色主色 `#7c3aed`、白字、浅紫底、白卡片及正文取自 admin 实际 token；深色改为淡紫 `#a78bfa`，背景/卡片/正文取自官网分享页。按钮、确认图标及焦点环统一紫色，顶部淡紫背景、18px 卡片圆角（窄屏 14px）及轻阴影沿用分享面板处理；保持「授权成功」简洁文案。`DESIGN.md` 新增浏览器授权页规则，client-auth 契约和同步信号同步，后续以 Web 品牌为准。
+
+验证：Windows `cargo check --all-targets --locked` 通过，无编译警告；静态 CSS/JS、文案与主题来源比对通过，浅色五个颜色与 admin token 一致，深色四个中性色及卡片处理与分享页一致。深浅色按钮对比度为 5.70:1/5.90:1，正文为 5.47:1/5.60:1。未启动浏览器或桌面应用，刷新本地 HTML 可预览，实际回调需重启开发客户端。
+
+### 界面调整 — 2026-11-30 · 授权成功文案与主题色
+
+根据用户反馈，将浏览器回执标题改为「授权成功」，正文简化为「请返回 Filter Manage，继续刚才的操作。」，按钮改为「关闭页面」，移除底部重复说明。配色改为当前 `src/index.css` 的实际主题 token，修正旧设计文档与运行时色值不一致：浅色深蓝配白字、深色淡蓝配深色字，确认图标统一用蓝色，浅色背景与文字同步对齐客户端。标题表示浏览器授权完成，登录/绑定最终结果继续由客户端事件确认。
+
+验证：Windows `cargo check --all-targets --locked` 通过，无编译警告；HTML/CSS/JS、文案及关页降级检查通过。深浅色各六个语义色逐一与运行时样式比对一致，按钮对比度分别为 7.74:1/7.51:1，正文为 10.03:1/8.48:1。仅更新静态内置页面，未启动浏览器或桌面应用；本地 HTML 预览刷新生效，实际回调需完整重启开发客户端再授权。
+
+### 界面调整 — 2026-11-30 · 浏览器授权回执
+
+将原生 OAuth loopback 的无样式 HTML 改为独立内置品牌回执页 `src-tauri/src/auth_callback.html`，复用项目图标与深浅色语义配色，适配窄屏及减少动态效果偏好。页面说明授权已收到、最终登录或绑定结果以客户端为准；点击「完成并关闭」尝试关闭标签，浏览器拒绝时提示手动关闭。页面不请求外部资源或唤起客户端，回执响应禁止缓存及来源泄漏，并设置限制资源/连接/嵌入的 CSP；尽力移除当前浏览器历史条目的 ticket 查询参数。契约见 [客户端登录](./api/client-auth.md#浏览器授权回执页2026-11-30)。
+
+验证：Windows `cargo check --all-targets --locked` 与该 Rust 文件的 rustfmt 检查通过，无新增编译警告；41 项现有账号/授权回归全部通过。静态 HTML/CSS/JS 检查和四种脚本场景（正常回调、历史条目更新受限、关闭受限、独立文件预览）通过，深浅色按钮及正文对比度均达到 4.5:1。遵循用户偏好，未启动浏览器或桌面应用，实际界面由用户手测。本次仅改客户端原生内置页面，需完整重启开发客户端后重新发起授权；服务端无需部署，正式安装包未发布。
+
+### 线上部署 — 2026-11-29 · GitHub 绑定与账号安全
+
+用户授权后，线上 market 直接提升预发验证过的同一镜像 `ee820a0a0dd6`，版本 `oauth-binding-prod-20261129`，未重新构建或夹带未完成云同步。此次服务端同时包含个人资料、邮箱/密码安全和内置分享头像依赖。GitHub 沿用既有应用凭据和回调；Linux DO/SB 保持关闭，生产 API/admin 与所有预发容器保持原 ID、镜像及启动时间。源码未提交/推送，官网展示代码和正式客户端安装包未发布。
+
+发布前确认生产账号 ID 已为 bigint，不会进入历史 text-ID 重置迁移；生产数据库 custom dump 已备份并验证归档，留在服务器用户私有目录。新增结构迁移后，账号、身份、会话、投稿、contributor、ICC 和分享的原有行指纹一致，三条原分享公开响应兼容。36 项线上检查通过，包含原登录、准确回调/PKCE、绑定发起及合成票据完成、账号保留、令牌轮换、旧令牌与重放拒绝；未发邮件，临时账号/身份/会话/state/票据已清理，清理后原始业务数据指纹仍一致。公网资料/绑定未登录返回 401，目录与公告 200，真实 GitHub 授权由用户手测。
+
+发布记录、私有备份及 compose override/rollback 位于服务器本机 `~/.local/state/filter-manage-releases/oauth-binding-prod-20261129/`；回退镜像 `filter-manage-market:before-oauth-binding-prod-20261129`，加法迁移保留以兼容回退。线上 market 使用固定版本镜像并暂时关闭 Watchtower，防止旧 latest 自动覆盖，后续标准 CI rollout 可恢复。全程没有启动或操作本地应用。
+
+### 账号登录与绑定 — 2026-11-29
+
+补充当前账号的第三方授权绑定入口，避免“未绑定”只有状态、用户误用退出再登录而创建另一个账号。共享 OAuth provider 选择支持 GitHub、Linux DO、Linux SB；未配置应用的选项保持关闭。绑定前验证当前密码或近期第三方登录；服务端会话绑定票据与普通登录票据隔离、冲突不合并、事务内轮换令牌并保留账号归属。Linux DO 端点已通过公开 OIDC 发现确认；Linux SB 文档需要登录，当前适配器要求显式配置 HTTPS 端点并在正式启用前核对其协议，不宣称已完成该站实测。
+
+预发 market 已发布 `oauth-binding-20261129`（镜像 `ee820a0a0dd6`），基于独立账号安全 worktree 构建，包含既有分享头像补丁，不带未完成云同步。GitHub 复用既有应用凭据和回调；本次 gh 只核对仓库、Actions 与部署 secret 名称，源码未提交/推送，采用已用过的 SSH 制品发布路径。仅 market 容器更新，生产与其他预发容器 ID、镜像和启动时间保持原样。数据库仍为 `filter_manage_staging`；Watchtower 继续关闭自动替换，回退镜像和持久发布记录可用。
+
+验证：客户端 129 项 Node 回归及 tsc/Vite 构建通过；Go userauth/API/share 全包在远程专用隔离测试库通过，vet 和 Linux market 构建通过。部署后 43 项接口检查通过，覆盖登录/绑定授权地址及原回调、PKCE、会话隔离、绑定保留账号、令牌轮换/其他会话吊销、票据重放、冲突不合并及近期登录要求；临时账号、身份、会话、state 和票据已清理。公网绑定两接口未登录均为 401，生产仍为旧版 404。未启动本地应用或进行桌面交互，临时界面夹具源码已移除；真实 GitHub 用户授权留给用户手测。Linux DO/SB 尚未启用，正式客户端与生产绑定未发布。
+
+### 预发部署 — 2026-11-28 · 内置分享头像与 R2 静态素材
+
+分享方案新增独立内置头像选择，默认沿用本机内置选择，本机自定义图片回退稳定的内置风景图。请求只携带 `avatarId`；服务端按 12 个编号白名单校验，数据库幂等增加 `avatar_id`，旧分享空值兼容。客户端导入预览使用内置图，官网和预发分享页通过白名单读取 R2 `avatars/v1/<id>.jpg`。自定义图片、data URL、本机路径和完整头像偏好继续不进入分享或云备份，选择器不增加许可入口。
+
+12 张图片及 catalog/署名/许可共 16 个对象已实际发布到现有 R2 桶，设置一年 immutable 缓存；公网逐文件 SHA-256 与本地源文件完全一致。发布脚本拒绝覆盖不同内容，支持上传和公网校验分开执行。后续社区可直接复用公开编号及静态映射，当前分享仍为匿名，不宣称登录账号归属。
+
+预发 market 和 admin 已部署本次 `share-avatar-20261128` 本地构建快照，分别为 `f7b6a6d3eaed`、`8e48bcc702d4`。服务端基于既有账号安全快照 `3d7c945` 加本次分享补丁，未包含云同步开发内容；同一补丁已同步回主 API checkout，并核对两处源码内容一致。生产 API/market/admin 容器 ID、镜像和启动时间在部署前后保持原样。预发数据库明确为 `filter_manage_staging`，线上数据库未写入。
+
+本次未提交或推送源码，沿用运行镜像的基础层，分别替换预发 market 二进制和 admin 静态产物。两服务使用版本镜像及 compose override，临时关闭 Watchtower 自动替换，避免旧 staging 标签把本次预发覆盖；基础 compose 未改，后续标准 CI rollout 可恢复。回退镜像、部署前后状态及 override 保存在服务器本机 `~/.local/state/filter-manage-releases/share-avatar-20261128/`，不含凭据。
+
+验证：126 项前端回归、客户端 tsc/Vite 构建、官网构建与落地页校验、admin 两项头像测试及 tsc/构建、Go share/API 全包真实远程隔离库测试和全模块 vet 通过。浏览器实测分类选择、生成请求只有编号、接收头像、本机自定义回退；临时预览源码已移除。预发公网验证空值/二次元/风景创建 201、详情及页面 200，外部 URL/data URL/路径/未知编号 400；临时分享全部清理且原链接恢复 404，已验证公网实际 JS 包包含 R2 映射。正式客户端安装包与生产官网/服务尚未发布，当前开发客户端切预发可联调。客户端构建仅保留既有 Browserslist 过期及单包大小提示。
+
+### 界面调整 — 2026-11-28 · 头像入口与选择器
+
+按用户反馈移除头像选择器内的作者、许可说明及「素材与许可」入口，来源/署名/许可继续保留在随包 README、catalog 和许可文本中。右上角顺序调整为「截图 → 消息 → 设置 → 分隔线 → 我的」，设置与工具按钮放在一起，头像位于最右侧。头像增加 1px 细边框与 2px 内留白，悬停边框提亮，展开账号菜单时显示轻量高亮环；按钮保持 32×32，与相邻顶栏按钮对齐。
+
+验证：9 项头像回归、TypeScript 检查和 Vite 生产构建通过。浏览器实测设置/头像换位后的顺序、统一 32px 按钮、头像菜单展开/收起和选择器精简布局正常，临时预览源码已移除。
+
+### 开发中 — 2026-11-28 · 二次元、海滩与山水头像
+
+按用户反馈替换首次内置的 Thumbs 卡通素材，改为二次元 4 张、海滩 4 张、山水风景 4 张，包含落日海岸、张家界、黄山和水墨山水。选择器增加分类、大缩略图和名称，默认使用海滩/风景；旧内置 ID 回退默认，自定义图片继续保持本机存储。全部图片随包内置；`public/avatars/catalog.json` 记录作者、许可、原图页面和显示位置，界面提供署名及「素材与许可」入口。素材为 Commons 标注公有领域/CC0/CC BY/CC BY-SA 的图片；保留署名和图片自身许可，不请求头像外链。Imagegen 原创制作尝试返回 404，未使用该接口结果或改用 API 付费生成。
+
+浏览器实测三类切换、圆形预览、选择保存、再次打开选中状态和完整许可说明正常；9 项头像回归覆盖三类资源/许可记录、默认图回退、离线及本地自定义隔离等行为。没有改动账号接口或云备份内容。
+
+最终验证：123 项前端 Node 测试、TypeScript 检查与 Vite 生产构建通过；构建产物包含全部 12 张新图及许可记录，不再包含旧卡通 SVG。现有 Browserslist 数据过期与单包体积提示保持。
+
+### 开发中 — 2026-11-27 · 内置头像与本地自定义
+
+首次实现「我的信息」头像预览选择、从本地图片设置、恢复默认和取消；保存后顶栏与资料头像同步。最初采用的 12 款 DiceBear Thumbs 素材已于 2026-11-28 根据用户反馈替换，见上方记录。自定义 PNG/JPG/WebP 最大 5 MB，本机检查签名及尺寸后居中裁切、重编码为 256×256，不保留源文件名/路径或 EXIF，按账号/环境独立持久化。头像只在本机生效，不进入账号资料接口、原生凭据或云端备份。契约及存储边界见 [客户端登录](./api/client-auth.md#本机头像2026-11-27)。
+
+浏览器实测通过：内置选择与保存、刷新恢复、自定义图像导入/裁切/保存/刷新、大小头像一致、实际资料窗口布局。纯色测试图转换为 256×256、943 字符的本地 WebP，未调用真实账号接口或上传图片。新增头像回归覆盖离线操作、素材许可/静态内容、本地账号环境隔离、无效格式与超限限制、存储失败和图像资源释放。
+
+完成验证：122 项前端 Node 测试通过，TypeScript 检查与 Vite 生产构建通过，产物包含 12 款 SVG 及许可说明。构建仅保留现有 Browserslist 数据过期与单包体积提示；未修改服务端、原生协议或新增依赖。
+
+### 开发中 — 2026-11-27 · 个人资料缓存
+
+「我的信息」按账号/环境通过 localStorage 长期保存公开资料，无自动删除期限，重启和会话续期后直接复用；超过一天未校验时保留已有资料并后台刷新，并发加载共用一次 IPC。资料和账号安全修改成功后立即持久化已确认字段，退出或鉴权失效时清理当前账号，账号/环境切换读取各自缓存。存储损坏重新获取，存储不可用退回内存，网络失败保留已加载内容并允许重新加载。令牌、密码、验证码和随登录时间变化的重新认证标志不持久化，安全请求继续由服务端验证。改动位于客户端 `auth.ts` 与 `useAccountSettings.ts`，服务端及原生协议不变，详见 [登录契约](./api/client-auth.md)。
+
+验证：114 项前端 Node 回归通过，覆盖重启恢复、半年旧数据离线保留、账号/环境持久化隔离、退出清理、公开字段白名单、损坏/不可用存储降级、并发合并、强制刷新、修改后更新和旧请求隔离；TypeScript 检查与 Vite 生产构建通过。构建仍有现有 Browserslist 数据过期和单包大小提示，本次未新增依赖或改动打包配置。
+
+### 预发部署 — 2026-11-25 · 个人资料与账号安全
+
+服务端账号功能快照 `codex/account-settings-staging` / `3d7c9452` 已于 2026-11-24 23:49（北京时间）部署既有预发 API/market。预发 market 运行镜像 `2ffa0b4b2daa`，主 API 为 `258d2dcd776c`；不包含本地尚未上线的云同步改动。部署版本及验证细节见 [登录契约](./api/client-auth.md#预发部署与联调2026-11-25)。
+
+58 项公网 HTTP/独立预发数据库联调检查通过，覆盖注册验证状态、Unicode 昵称修改、邮箱绑定/更换、首次设密码/改密码、错误凭据不改变账号、令牌轮换与其他会话吊销、邮箱冲突，以及 refresh 不延长无密码账号的重新认证窗口。测试使用临时邮箱账号和 OAuth 身份夹具，验证码由受控数据库夹具注入，未发送真实邮件或完成真实 GitHub 授权；临时账号、身份、会话及所有测试验证码已清理，未重置账号序列。
+
+CI run `45428435683` 镜像推送后因 GitHub 构建缓存导出 504 报失败，SSH rollout 被跳过；`watchtower-staging` 随后完成两容器更新（`Updated=2, Failed=0`）。本记录以运行版本和联调结果确认预发已部署，不声称 CI 全绿。线上 API/market 容器 ID、镜像与启动时间在验证前后不变，未写线上数据库；线上新接口和客户端安装包仍未发布。开发客户端请切预发并完整重启原生 `tauri dev`，仅刷新前端不能更新新增 IPC。
+
+### 开发中 — 2026-11-24 · 个人资料与账号安全
+
+沿用既有邮箱/GitHub 账号与原生安全凭据体系，补齐「我的信息」真实资料编辑和账号安全流程；生产/预发环境不进入资料界面。
+
+| 类型 | 端 | 说明与原因 | 关键文件 | 文档 |
+|---|---|---|---|---|
+| 功能 | 客户端前端 | 可编辑昵称、绑定/验证/更换邮箱、首次设密码/改密码；真实加载/错误/成功状态，保留旧投稿与备份入口 | MyInfoModal.tsx、useAccountSettings.ts、accountSettings.ts、auth.ts | [登录契约](./api/client-auth.md) |
+| 功能 | 客户端原生 | 六个明确 IPC；令牌仍仅在 Rust/keyring，独立操作取消和旧结果保护，安全更新持久化后发公开会话 | account.rs、account_tests.rs、auth.rs、lib.rs | [三端交接](./handoff/account-settings-frontend.md) |
+| 功能 | Go market | 资料与账号安全接口、邮箱验证状态和按账号/用途隔离验证码；强认证、原子安全更新、当前轮换及其他会话吊销 | userauth/account_settings*.go、api/account_settings.go、repo.go | API 仓库 docs/client-auth.md |
+| 修复 | Go market | 账号锁先于会话锁；邮箱登录同事务锁定账号并验证密码，防旧密码在安全变更后创建会话 | userauth/service.go、account_settings_service_integration_test.go | [登录契约](./api/client-auth.md) |
+
+验证已使用用户明确授权的新建远程隔离数据库、专用账号与本机 SSH 隧道；测试库名/loopback 保护保持，单项测试创建并清理独立 schema。定向注册验证、昵称修改、GitHub 类型账号绑定邮箱与首次设密码、验证码隔离/错误上限、邮箱冲突、密码失败回滚、其他会话吊销、并发修改与旧密码登录竞态已通过。
+
+最终验证：Windows cargo check --all-targets --locked 无错误或编译警告；Rust 全量 192 通过、3 项既有探针/跨组件测试默认忽略。前端 96 项 Node 回归与 tsc/Vite 生产构建通过；三端密码字符/UTF-8 字节边界已对齐，注册/绑定/设密码按同环境与归一化邮箱共享 60 秒发送冷却。远程 API 与 userauth 全包测试通过；repo/schema 16 项及三组并发各 10 轮通过；Go vet 通过。
+
+全量 Go 远程集成另有 3 项既有 cloudsync 回归失败：TestRepoPlanAccountEnvironmentAndExpiry、TestRepoReceiptExpiryIsRecheckedAfterSnapshotLockWait 的短时间窗口，以及 TestRepoNativeLargeManifestRoundTrip 的大快照超时；本次未修改 cloudsync 实现或这些测试，不声称全量 Go 集成通过。新接口尚未部署线上/既有预发服务，客户端尚未发布。
+
+### 服务端配置 — 2026-11-24 · 线上 GitHub 登录
+
+线上 market 补齐 `OAUTH_GITHUB_CLIENT_ID` / `OAUTH_GITHUB_CLIENT_SECRET`，复用已有 GitHub 应用配置；保留私有回退备份并重建线上 market 容器，运行镜像未变化。服务端环境变量模板补充两项 OAuth 配置。
+
+| 类型 | 端 | 说明与原因 | 关键文件 | 文档 |
+|---|---|---|---|---|
+| 配置 | Go market | 线上此前缺少 GitHub 凭据，providers 仅返回邮箱，客户端按返回值隐藏 GitHub 入口；现已返回 email/github | 服务器 market.env、API 仓库 .env.example | [登录契约](./api/client-auth.md) |
+
+验证：线上与预发的公开 providers 均返回 email/github，start 均为 302 到 GitHub，redirect_uri 各自对应本环境 HTTPS callback，state 与 S256 PKCE 存在。尚未使用真实 GitHub 账号完成授权及 ticket 兑换；本次不代表新版客户端或云端备份服务发布。
+
 ### 开发中 — 2026-11-20 · 登录与云端备份一期
 
 基于 v0.6.3 迁回 `34055a0` / `e10ae57` 中的安全登录与生命周期实现，保留已发布颜色恢复、显示后端及内置预览。新增显式手动备份和合并恢复；第一期整份快照 revision 防覆盖，不自动双向同步。
