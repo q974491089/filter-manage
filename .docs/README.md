@@ -1,5 +1,18 @@
 # Agent 内部文档
 
+### v0.7.1 — 2026-12-05 · 安装包体积瘦身（13.99 MiB → 4.28 MiB）
+
+消除静态资源冗余与双份打包、将客户端内置头像缩放到适配尺寸并开启 Rust Release 编译体积优化，在功能与视觉清晰度无损的前提下将 NSIS 安装包从 `13.99 MiB`（`14.67 MB`）压减至 `4.28 MiB`（`4.48 MB`，降幅 `69.4%`）。
+
+| 类型 | 端 | 说明 | 涉及文件 | 文档 |
+|------|----|------|---------|------|
+| 优化 | 前端 + 资源 | 清理未在客户端引用的 `public/preview/`（0.60 MB）、`public/vite.svg` 以及 `public/game-previews/`（含重复 PNG 3.59 MB 与未使用原图 `sources/` 1.26 MB）；`docs/public/` 独立保留不受影响 | `public/` | — |
+| 优化 | 后端 + 前端 | 内置游戏预览图改为单份 1280×720 RGB JPEG（与官网分享页一致，共 517 KB 替换原 3.59 MB PNG）；Rust 引入纯 Rust `zune-jpeg` 解码并新增 `get_builtin_preview_original` 命令，前端改为按需读取并内存缓存，消除前后端双份嵌入 | `builtin_preview.rs`, `lib.rs`, `src-tauri/resources/game-previews/*`, `builtinPreview.ts`, `BuiltinPreviewPicker.tsx`, `ImportShareModal.tsx` | — |
+| 优化 | 资源 | 客户端内置 12 款头像按原始宽高比缩至短边 256px 优化 JPEG（1,985.5 KB → 282.0 KB），保持 `objectPosition` 裁切一致且不影响 R2 已发布的高清分享头像 | `public/avatars/*.jpg` | [client-auth.md](./api/client-auth.md) |
+| 优化 | 后端配置 | `Cargo.toml` 新增 `[profile.release]`（`panic = "abort"`、`codegen-units = 1`、`lto = true`、`opt-level = "s"`、`strip = true`）显著压减原生可执行文件体积 | `src-tauri/Cargo.toml` | — |
+
+验证：`cargo check --all-targets` 零警告、`cargo test --lib -- --test-threads=1` 209 通过（含新增 JPEG 原图与中性保真单测）；前端 `tsc --noEmit`、`node --test` 131 项全过、`npm run build`、`npm run docs:build`、`verify-share-landing.mjs` 与 `npm ci --dry-run` 全部通过；本地 `tauri build --bundles nsis` 实测安装包为 `4.28 MiB`（`4,484,935` bytes），`dist/` 为 `1.50 MiB`。
+
 ### v0.7.0 — 2026-12-04 · 账号登录、云同步 v2、ICC 快捷删除与功能开关全栈门控
 
 本版本正式发布安全客户端账号体系（邮箱验证码注册/登录/找回密码、GitHub/OAuth 绑定、个人资料与本机头像）、云同步 v2（含自动云同步、冲突保护、恢复前本地备份）、ICC 快捷删除、内置分享头像，以及 `client_login` / `cloud_sync` 前后端 + 服务端三层功能开关硬门控。

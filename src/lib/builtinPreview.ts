@@ -75,8 +75,32 @@ export function hasPreviewIcc(iccBase64?: string | null, profileName?: string | 
 const PREVIEW_CACHE_LIMIT = 6;
 const previewCache = new Map<string, string>();
 const previewPending = new Map<string, Promise<string>>();
+const originalCache = new Map<BuiltinSceneId, string>();
+const originalPending = new Map<BuiltinSceneId, Promise<string>>();
 let lastIccSource: string | null = null;
 let lastIccToken = "none";
+
+export function peekBuiltinOriginal(scene: BuiltinSceneId): string | null {
+  return originalCache.get(scene) ?? null;
+}
+
+export async function loadBuiltinOriginal(scene: BuiltinSceneId): Promise<string> {
+  const cached = originalCache.get(scene);
+  if (cached !== undefined) return cached;
+  const pending = originalPending.get(scene);
+  if (pending) return pending;
+  const task = invoke<string>("get_builtin_preview_original", { sceneId: scene })
+    .then((base64) => {
+      const url = `data:image/jpeg;base64,${base64}`;
+      originalCache.set(scene, url);
+      return url;
+    })
+    .finally(() => {
+      originalPending.delete(scene);
+    });
+  originalPending.set(scene, task);
+  return task;
+}
 
 function iccToken(iccBase64?: string | null, profileName?: string | null): string {
   if (iccBase64) {

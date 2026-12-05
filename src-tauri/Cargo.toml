@@ -1,6 +1,6 @@
 [package]
 name = "filter-manage"
-version = "0.7.0"
+version = "0.7.1"
 description = "ICC Filter & NVIDIA Color Settings Manager"
 authors = ["you"]
 edition = "2021"
@@ -35,6 +35,7 @@ time = { version = "0.3.47", features = ["parsing", "formatting"] }
 # ICC 内容寻址、传输校验与持有证明共用 SHA-256。
 sha2 = "0.10"
 png = "0.17"
+zune-jpeg = "0.4"
 base64 = "0.22"
 windows-core = "0.58"
 dirs = "5"
@@ -61,3 +62,10 @@ windows = { version = "0.58", features = [
     "Win32_System_Rpc",
     "implement",
 ] }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

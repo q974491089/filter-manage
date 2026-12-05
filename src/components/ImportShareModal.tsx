@@ -15,6 +15,8 @@ import {
   bytesBase64,
   hasPreviewIcc,
   isNeutralPreview,
+  loadBuiltinOriginal,
+  peekBuiltinOriginal,
   renderBuiltinPreview,
   type PreviewSettings,
 } from "../lib/builtinPreview";
@@ -124,6 +126,7 @@ export default function ImportShareModal({
   const [zoomOpen, setZoomOpen] = useState(false);
   /** 内置场景渲染出的模拟效果图（data URL）；null = 未渲染或回落到 cover 图 */
   const [previewDataUrl, setPreviewDataUrl] = useState<string | null>(null);
+  const [builtinOriginalUrl, setBuiltinOriginalUrl] = useState<string>("");
   const [previewOriginal, setPreviewOriginal] = useState(false);
   /** 分享附带的 ICC 文件字节（base64），用于本地渲染保真预览 */
   const [iccBase64, setIccBase64] = useState<string | null>(null);
@@ -139,6 +142,7 @@ export default function ImportShareModal({
     setStage("");
     setImageFailed(false);
     setPreviewDataUrl(null);
+    setBuiltinOriginalUrl("");
     setPreviewOriginal(false);
     setIccBase64(null);
     setResCompat(null);
@@ -211,6 +215,31 @@ export default function ImportShareModal({
       cancelled = true;
     };
   }, [open, share, iccBase64]);
+
+  // 加载内置场景原图（单份嵌入 Rust 端，供切回「内置原图」时即时展示）
+  useEffect(() => {
+    if (!open || !share) {
+      setBuiltinOriginalUrl("");
+      return;
+    }
+    const targetScene = builtinScene(share.previewScene ?? "");
+    const cached = peekBuiltinOriginal(targetScene);
+    if (cached) {
+      setBuiltinOriginalUrl(cached);
+      return;
+    }
+    let cancelled = false;
+    void loadBuiltinOriginal(targetScene)
+      .then((url) => {
+        if (!cancelled) setBuiltinOriginalUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setBuiltinOriginalUrl("");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, share]);
 
   if (!open) return null;
 
@@ -377,10 +406,10 @@ export default function ImportShareModal({
   const coverUrl = share ? shareAssetUrl(share.coverKey || share.thumbKey) : "";
   // 内置预览：优先显示本地渲染的模拟效果，可切回内置原图；没有渲染结果时回落 cover 图
   const scene = share ? builtinScene(share.previewScene ?? "") : null;
-  const builtinOriginal = scene ? `/game-previews/${scene}.png` : "";
+  const builtinOriginal = scene ? (builtinOriginalUrl || peekBuiltinOriginal(scene) || "") : "";
   const shownImage = previewDataUrl
     ? previewOriginal
-      ? builtinOriginal
+      ? (builtinOriginal || previewDataUrl)
       : previewDataUrl
     : coverUrl;
   const bannerLabel = previewDataUrl

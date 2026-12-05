@@ -6,11 +6,11 @@ publisher and the store page it came from in `sources.json`.
 
 Copyright of these screenshots belongs to their respective publishers
 (Team Jade / TiMi Studio Group, Valve, Riot Games). They are redistributed here
-unmodified apart from resizing to 1280 x 720 and PNG conversion, solely so the app
+unmodified apart from resizing to 1280 x 720 and JPEG re-encoding, solely so the app
 can render an offline color-simulation preview. Image rights apply to these assets
 and their color-adjusted derivatives; they do not change the license of the
 surrounding application. If a publisher asks for removal, drop the matching file
-in `sources/` and rebuild the derived PNGs.
+and rebuild the derived previews.
 
 Scene meanings:
 

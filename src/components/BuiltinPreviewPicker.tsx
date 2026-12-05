@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
-  BUILTIN_SCENES, bytesBase64, hasPreviewIcc, isNeutralPreview, NEUTRAL_PREVIEW_SETTINGS,
-  peekBuiltinPreview, renderBuiltinPreview, type BuiltinSceneId, type PreviewSettings,
+  BUILTIN_SCENES, bytesBase64, hasPreviewIcc, isNeutralPreview, loadBuiltinOriginal, NEUTRAL_PREVIEW_SETTINGS,
+  peekBuiltinOriginal, peekBuiltinPreview, renderBuiltinPreview, type BuiltinSceneId, type PreviewSettings,
 } from "../lib/builtinPreview";
 import { Icon } from "./Icon";
 import SegmentedTabs from "./SegmentedTabs";
@@ -21,6 +21,14 @@ interface Props {
 export default function BuiltinPreviewPicker({ scene, onChange, settings = NEUTRAL_PREVIEW_SETTINGS, iccBase64, iccFile, profileName, disabled = false }: Props) {
   /** 每个场景的模拟效果图（data URL）；打开/参数变化时三张一起预生成，点 tab 零等待 */
   const [effects, setEffects] = useState<Partial<Record<BuiltinSceneId, string>>>({});
+  const [originals, setOriginals] = useState<Partial<Record<BuiltinSceneId, string>>>(() => {
+    const initial: Partial<Record<BuiltinSceneId, string>> = {};
+    for (const item of BUILTIN_SCENES) {
+      const cached = peekBuiltinOriginal(item.id);
+      if (cached) initial[item.id] = cached;
+    }
+    return initial;
+  });
   const [original, setOriginal] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -28,8 +36,23 @@ export default function BuiltinPreviewPicker({ scene, onChange, settings = NEUTR
   const sequence = useRef(0);
   const settingsKey = JSON.stringify(settings);
   const effect = effects[scene] ?? null;
-  const originalSrc = `/game-previews/${scene}.png`;
+  const originalSrc = originals[scene] ?? peekBuiltinOriginal(scene) ?? "";
   const shownSrc = original || !effect ? originalSrc : effect;
+
+  // 预加载三张内置原图（Rust 单份嵌入，毫秒级返回并永久缓存在内存）
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.allSettled(
+      BUILTIN_SCENES.map(({ id }) =>
+        loadBuiltinOriginal(id).then((url) => {
+          if (!cancelled) setOriginals((prev) => (prev[id] === url ? prev : { ...prev, [id]: url }));
+        }),
+      ),
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     const request = ++sequence.current;
@@ -125,9 +148,9 @@ export default function BuiltinPreviewPicker({ scene, onChange, settings = NEUTR
             ariaLabel="切换预览场景"
             className="absolute right-sm top-sm z-10"
           />
-          <button type="button" onClick={() => setZoomOpen(true)} aria-label={`放大查看 ${selected.name} 预览图`}
+          <button type="button" onClick={() => shownSrc && setZoomOpen(true)} aria-label={`放大查看 ${selected.name} 预览图`}
             className="group relative block h-full w-full cursor-zoom-in focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary">
-            <img src={shownSrc} alt={`${selected.name} · ${original ? "原图" : "模拟效果"}`} className="h-full w-full object-contain" draggable={false} />
+            {shownSrc ? <img src={shownSrc} alt={`${selected.name} · ${original ? "原图" : "模拟效果"}`} className="h-full w-full object-contain" draggable={false} /> : null}
             <span className="pointer-events-none absolute bottom-sm right-sm flex items-center gap-xs rounded bg-black/60 px-sm py-xs text-[11px] text-white opacity-70 transition-opacity group-hover:opacity-100">
               <Icon name="zoom_in" className="text-[14px]" />
               点击放大
@@ -158,7 +181,7 @@ export default function BuiltinPreviewPicker({ scene, onChange, settings = NEUTR
         <button type="button" onClick={() => void openUrl(selected.source).catch(() => setError("无法打开图片来源"))} className="ml-1 text-primary hover:underline">图片来源</button>
       </p>
 
-      {zoomOpen ? createPortal(
+      {zoomOpen && shownSrc ? createPortal(
         <div data-component="BuiltinPreviewPicker" data-name="zoom"
           className="fixed inset-0 z-[400] flex flex-col items-center justify-center gap-md bg-black/90 p-4 sm:p-8"
           role="dialog" aria-modal="true" aria-label="预览图放大查看"

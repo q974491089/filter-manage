@@ -252,6 +252,7 @@ pub fn run() {
             icc::search_icc_profiles,
             icc::set_preview_image,
             icc::capture_icc_effect_preview,
+            builtin_preview::get_builtin_preview_original,
             builtin_preview::render_builtin_icc_preview,
             icc::save_icc_effect_preview,
             icc::open_icc_effect_preview_directory,
