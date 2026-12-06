@@ -23,6 +23,7 @@ import SegmentedTabs from "../SegmentedTabs";
 import Select from "../Select";
 import CategoryFilterBar from "./CategoryFilterBar";
 import PlanCard from "./PlanCard";
+import PlanDetailModal from "./PlanDetailModal";
 
 export interface LocalPlanConfig {
   name: string;
@@ -63,7 +64,10 @@ export default function PlanMarketView({
   publishEnabled,
   session,
   apiEnv,
+  selectedDeviceId,
   onOpenLogin,
+  onPlanImported,
+  onApplyImportedConfig,
   showToast,
 }: PlanMarketViewProps) {
   const [activeTab, setActiveTab] = useState<PlazaTab>("discover");
@@ -346,8 +350,21 @@ export default function PlanMarketView({
     }
   };
 
-  // 预留给 Task 14/15 弹窗的未读状态占位，防止 tsc 报未用变量
-  void selectedPlan;
+  const handlePlanUpdated = useCallback((updated: MarketPlan) => {
+    setItems((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+    setSelectedPlan((prev) => (prev && prev.id === updated.id ? updated : prev));
+  }, []);
+
+  const handlePlanUnfavorited = useCallback(
+    (planId: string) => {
+      if (activeTab !== "favorites") return;
+      setItems((prev) => prev.filter((item) => item.id !== planId));
+      setTotal((prev) => Math.max(0, prev - 1));
+    },
+    [activeTab],
+  );
+
+  // 预留给 Task 15 弹窗的状态占位，防止 tsc 报未用变量
   void publishOpen;
   void editingPlan;
 
@@ -674,6 +691,20 @@ export default function PlanMarketView({
           )}
         </div>
       </div>
+
+      {/* 方案详情弹窗 */}
+      <PlanDetailModal
+        plan={selectedPlan}
+        session={session}
+        selectedDeviceId={selectedDeviceId}
+        onClose={() => setSelectedPlan(null)}
+        onOpenLogin={onOpenLogin}
+        onPlanUpdated={handlePlanUpdated}
+        onUnfavorited={handlePlanUnfavorited}
+        onPlanImported={onPlanImported}
+        onApplyImportedConfig={onApplyImportedConfig}
+        showToast={showToast}
+      />
 
       {/* 删除确认弹窗 */}
       {deletingPlan ? (
