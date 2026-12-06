@@ -3,7 +3,8 @@ import { invoke } from "../lib/ipc";
 import { debugNote } from "../lib/debug";
 import BuiltinPreviewPicker from "./BuiltinPreviewPicker";
 import { DEFAULT_PREVIEW_SCENE, type BuiltinSceneId } from "../lib/builtinPreview";
-import { sha256Hex, getContributorId, getSubmissionTokens, uploadToGateway } from "../lib/submissions";
+import { getContributorId, getSubmissionTokens } from "../lib/submissions";
+import { base64ToBytes, sha256Hex, uploadToGateway } from "../lib/gatewayUpload";
 import { checkShareIcc, ContentRejectedError, createShare, shareUrl, type ShareColor } from "../lib/share";
 import { Icon } from "./Icon";
 import { useModalAccessibility } from "../hooks/useModalAccessibility";
@@ -109,9 +110,7 @@ export default function SharePlanModal({
       try {
         const contributorId = await getContributorId();
         const tokens = await getSubmissionTokens(contributorId, nicknameRef.current.trim());
-        const binary = atob(bytes.base64);
-        const buffer = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i += 1) buffer[i] = binary.charCodeAt(i);
+        const buffer = base64ToBytes(bytes.base64);
         await uploadToGateway(
           `${tokens.gatewayUrl}/v1/icc`,
           tokens.iccToken,
@@ -146,9 +145,7 @@ export default function SharePlanModal({
           { name: iccName },
         );
         if (cancelled) return;
-        const binary = atob(file.base64);
-        const bytes = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+        const bytes = base64ToBytes(file.base64);
         const sha = await sha256Hex(bytes.buffer);
         if (cancelled) return;
         setIccBytes({ base64: file.base64, sha256: sha, size: file.sizeBytes });

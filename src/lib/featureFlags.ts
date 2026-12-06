@@ -13,14 +13,13 @@
  * 新增受控入口时：在这里加 key 常量 + 在对应组件接 isEnabled
  * （服务端 seed 需要内置时在 internal/features/repo.go 的 defaultFlags 补一行）。
  *
- * 子项（如 icc_market_upload）由服务端做父级级联：父项关闭时下发值已是
+ * 子项（如 plan_market_publish）由服务端做父级级联：父项关闭时下发值已是
  * false，客户端无需关心层级，仍按扁平 key 判断。
  */
-export const FEATURE_ICC_MARKET = "icc_market";
-/** 子项：市场投稿（客户端「我要提供」/「我的提交」+ 后台审核列表） */
-export const FEATURE_ICC_MARKET_UPLOAD = "icc_market_upload";
-/** 子项：管理端投稿审核列表 */
-export const FEATURE_ICC_MARKET_REVIEW = "icc_market_review";
+/** 方案广场：客户端顶栏「方案广场」视图、公开方案浏览/导入与点赞收藏 */
+export const FEATURE_PLAN_MARKET = "plan_market";
+/** 子项：方案广场用户发布、编辑与删除（父项 plan_market 关闭时级联失效） */
+export const FEATURE_PLAN_MARKET_PUBLISH = "plan_market_publish";
 /** 方案分享：客户端「分享」按钮与「导入分享链接」入口 */
 export const FEATURE_PLAN_SHARE = "plan_share";
 /** NVIDIA 专用调色：仅远程开关明确开启时展示实验入口。 */

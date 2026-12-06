@@ -164,10 +164,12 @@ test("logged-in submissions omit UUID while anonymous requests retain it", async
     if (cmd === "auth_market_request") { requests.push(args); return { items: [] }; }
   };
   const { auth } = await authModules(invoke);
-  const submissions = await loadModule("./submissions.ts", {
-    "./ipc": { invoke }, "./auth": auth,
+  const gatewayUpload = await loadModule("./gatewayUpload.ts", {
     "@noble/hashes/sha2.js": { sha256: () => new Uint8Array() },
     "@noble/hashes/utils.js": { bytesToHex: () => "" },
+  });
+  const submissions = await loadModule("./submissions.ts", {
+    "./ipc": { invoke }, "./auth": auth, "./gatewayUpload": gatewayUpload,
   });
   auth.authLifecycle.selectEnvironment("production");
   auth.authLifecycle.accept(session("current"));

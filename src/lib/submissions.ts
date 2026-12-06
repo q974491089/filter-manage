@@ -1,7 +1,8 @@
-import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex } from "@noble/hashes/utils.js";
 import { invoke } from "./ipc";
 import { authLifecycle, authMarketRequest } from "./auth";
+import { resolveGatewayUrl, sha256Hex, uploadToGateway } from "./gatewayUpload";
+
+export { resolveGatewayUrl, sha256Hex, uploadToGateway };
 
 // 接口基址随接口环境走（开发构建可在设置中切预发），见 lib/serverEnv.ts；
 // 上传网关地址来自投稿令牌响应（gatewayUrl），天然跟随环境。
@@ -44,39 +45,10 @@ export async function getSubmissionTokens(
   nickname: string,
 ): Promise<SubmissionTokens> {
   const tokens = await authMarketRequest<SubmissionTokens>("POST", "/api/market/submissions/token", { contributorId, nickname });
-  // tauri dev 时前端 origin 是 localhost:5173，直连网关会被 CORS 预检拦截；
-  // Vite 已把 /v1 代理到网关（见 vite.config.ts），这里改走同源相对路径。
-  // 打包后 origin 是 tauri.localhost，本就在 Worker 白名单里，用绝对地址。
-  const sameOrigin = import.meta.env.DEV;
   return {
     ...tokens,
-    gatewayUrl: sameOrigin ? "" : tokens.gatewayUrl,
+    gatewayUrl: resolveGatewayUrl(tokens.gatewayUrl, import.meta.env.DEV),
   };
-}
-
-export async function uploadToGateway(
-  url: string,
-  token: string,
-  sha256: string,
-  buffer: ArrayBuffer,
-  contentType: string,
-): Promise<{ key: string; duplicate: boolean }> {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": contentType,
-      "X-Content-SHA256": sha256,
-    },
-    body: buffer,
-  });
-  const data = await res.json().catch(() => null);
-  if (!res.ok) {
-    throw new Error(
-      data?.error ? `上传失败：${data.error}` : `上传失败（HTTP ${res.status}）`,
-    );
-  }
-  return { key: String(data?.key ?? ""), duplicate: Boolean(data?.duplicate) };
 }
 
 export async function createSubmission(payload: CreateSubmissionPayload) {
@@ -92,9 +64,4 @@ export async function getMySubmissions(
     : `/api/market/submissions?contributorId=${encodeURIComponent(contributorId)}`;
   const data = await authMarketRequest<{ items: MySubmission[] }>("GET", path);
   return data.items;
-}
-
-export async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
-  // 纯 JS 实现，避免依赖 WebView 的 secure context / crypto.subtle
-  return bytesToHex(sha256(new Uint8Array(buffer)));
 }

@@ -1,7 +1,12 @@
 import { useEffect, useState } from "react";
 import { invoke } from "../lib/ipc";
 import { debugNote } from "../lib/debug";
-import { sha256Hex } from "../lib/submissions";
+import { sha256Hex } from "../lib/gatewayUpload";
+import {
+  analyzeImportedResolution,
+  pickUniquePresetName,
+  type DisplayModeList,
+} from "../lib/planImport";
 import { serverEnv } from "../lib/serverEnv";
 import {
   getShare,
@@ -47,62 +52,6 @@ interface ColorConfig {
   rgb_b?: number;
   resolution?: string | null;
   icc_profile: string | null;
-}
-
-/** 对应后端 icc::DisplayModeList / DisplayModeInfo / CurrentDisplayMode */
-interface DisplayModeInfo {
-  width: number;
-  height: number;
-  refresh_rates: number[];
-  is_current: boolean;
-}
-
-interface DisplayModeList {
-  modes: DisplayModeInfo[];
-  current: { width: number; height: number; refresh_rate: number } | null;
-}
-
-/** 解析方案分辨率字段 "宽x高[@Hz]"（与后端 parse_resolution 同规则，容忍大写 X 与 ×） */
-function parseResolutionSpec(spec: string): { w: number; h: number; hz?: number } | null {
-  const m = spec.trim().match(/^(\d+)\s*[xX×]\s*(\d+)(?:\s*@\s*(\d+))?$/);
-  if (!m) return null;
-  const w = Number(m[1]);
-  const h = Number(m[2]);
-  const hz = m[3] !== undefined ? Number(m[3]) : undefined;
-  if (w <= 0 || h <= 0) return null;
-  if (hz !== undefined && hz <= 0) return null;
-  return { w, h, hz };
-}
-
-/**
- * 导入预检：分享方案的分辨率当前显示器是否支持。返回落库值与给用户的说明。
- * - 宽高不支持 / 字段无效 → 分辨率保存为 null（导入不携带分辨率；应用时若有本应用还原点，会恢复原显示模式）
- * - 宽高支持但指定刷新率不支持 → 只去掉 @Hz（沿用该分辨率的默认刷新率）
- * - 当前模式即使枚举缺失也算支持（与后端 preset_mode_supported 同口径，防驱动枚举抖动）
- */
-function analyzeSharedResolution(spec: string, list: DisplayModeList): { value: string | null; note: string | null } {
-  const parsed = parseResolutionSpec(spec);
-  if (!parsed) {
-    return { value: null, note: "方案中的分辨率字段无效，导入后将不携带分辨率；应用时若有本应用保存的还原点，会恢复原显示模式" };
-  }
-  const matchesCurrent = list.current !== null
-    && list.current.width === parsed.w
-    && list.current.height === parsed.h
-    && (parsed.hz === undefined || parsed.hz === list.current.refresh_rate);
-  const mode = list.modes.find((m) => m.width === parsed.w && m.height === parsed.h);
-  if (!matchesCurrent && !mode) {
-    return {
-      value: null,
-      note: `当前显示器不支持 ${parsed.w}×${parsed.h}，导入后将不携带该分辨率；应用时若有本应用保存的还原点，会恢复原显示模式`,
-    };
-  }
-  if (parsed.hz !== undefined && mode && !mode.refresh_rates.includes(parsed.hz) && !matchesCurrent) {
-    return {
-      value: `${parsed.w}x${parsed.h}`,
-      note: `当前显示器不支持 ${parsed.w}×${parsed.h}@${parsed.hz}Hz，已删除失效的刷新率，导入后按该分辨率的默认刷新率应用`,
-    };
-  }
-  return { value: spec, note: null };
 }
 
 const inputClass =
@@ -283,7 +232,7 @@ export default function ImportShareModal({
       const list = await invoke<DisplayModeList>("get_display_modes", {
         deviceId: deviceId ?? null,
       });
-      setResCompat(analyzeSharedResolution(spec, list));
+      setResCompat(analyzeImportedResolution(spec, list));
     } catch (err) {
       // 枚举失败不拦导入：落库保留原值，应用时还有 apply_preset_resolution 兼容兜底
       debugNote(`导入预检分辨率失败（保留原值）：${String(err)}`);
@@ -296,20 +245,10 @@ export default function ImportShareModal({
     const existing = await invoke<Array<{ name?: string }>>("list_configs").catch(
       () => [] as Array<{ name?: string }>,
     );
-    const taken = new Set(
-      (Array.isArray(existing) ? existing : [])
-        .map((item) => (typeof item === "string" ? item : item?.name ?? ""))
-        .filter(Boolean),
-    );
-    const cleaned = base.trim() || "分享的方案";
-    if (!taken.has(cleaned)) return cleaned;
-    const suffixed = `${cleaned}（分享）`;
-    if (!taken.has(suffixed)) return suffixed;
-    for (let i = 2; i <= 50; i += 1) {
-      const candidate = `${cleaned}（分享 ${i}）`;
-      if (!taken.has(candidate)) return candidate;
-    }
-    return `${cleaned}（${Date.now()}）`;
+    const names = (Array.isArray(existing) ? existing : [])
+      .map((item) => (typeof item === "string" ? item : item?.name ?? ""))
+      .filter(Boolean);
+    return pickUniquePresetName(base, names, "分享", "分享的方案");
   }
 
   async function doImport() {
@@ -368,7 +307,7 @@ export default function ImportShareModal({
           const list = await invoke<DisplayModeList>("get_display_modes", {
             deviceId: deviceId ?? null,
           });
-          const compat = analyzeSharedResolution(resolution, list);
+          const compat = analyzeImportedResolution(resolution, list);
           resolution = compat.value;
           resNote = compat.note;
         } catch (err) {
