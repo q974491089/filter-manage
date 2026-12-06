@@ -24,6 +24,8 @@ import AuthModal from "./components/AuthModal";
 import AccountMenu from "./components/AccountMenu";
 import MyInfoModal from "./components/MyInfoModal";
 import CloudSyncNotice from "./components/CloudSyncNotice";
+import SegmentedTabs from "./components/SegmentedTabs";
+import PlanMarketView from "./components/planMarket/PlanMarketView";
 import { Icon } from "./components/Icon";
 import { useUpdater } from "./hooks/useUpdater";
 import { useAnnouncements } from "./hooks/useAnnouncements";
@@ -31,6 +33,7 @@ import { useFeatureFlags } from "./hooks/useFeatureFlags";
 import { useDisplayColorBackend } from "./hooks/useDisplayColorBackend";
 import { useClientAuth } from "./hooks/useClientAuth";
 import {
+  FEATURE_PLAN_MARKET, FEATURE_PLAN_MARKET_PUBLISH,
   FEATURE_PLAN_SHARE, FEATURE_NVIDIA_COLOR_BACKEND, FEATURE_CLIENT_LOGIN,
   FEATURE_CLOUD_SYNC, isClientFeatureEnabled,
 } from "./lib/featureFlags";
@@ -159,6 +162,12 @@ function App() {
   const clientDevEntry = import.meta.env.DEV || featureFlags.runtimeEnv?.isDev === true;
   const clientLoginEnabled = isClientFeatureEnabled(featureFlags.state.flags, FEATURE_CLIENT_LOGIN, clientDevEntry);
   const cloudSyncEnabled = clientLoginEnabled && isClientFeatureEnabled(featureFlags.state.flags, FEATURE_CLOUD_SYNC, clientDevEntry);
+  const planMarketEnabled = featureFlags.isEnabled(FEATURE_PLAN_MARKET);
+  const planMarketPublishEnabled = planMarketEnabled && featureFlags.isEnabled(FEATURE_PLAN_MARKET_PUBLISH);
+  const [activeView, setActiveView] = useState<"tuner" | "market">("tuner");
+  useEffect(() => {
+    if (!planMarketEnabled) setActiveView("tuner");
+  }, [planMarketEnabled]);
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [showMyInfoModal, setShowMyInfoModal] = useState(false);
   const reauthentication = useRef(createAccountReauthenticationGuard());
@@ -441,12 +450,13 @@ function App() {
 
   // 更新滑动指示器位置
   useEffect(() => {
+    if (activeView !== "tuner") return;
     const idx = monitors.findIndex((m) => m.device_id === selectedDeviceId);
     const btn = monitorRefs.current[idx];
     if (btn) {
       setIndicator({ left: btn.offsetLeft, width: btn.offsetWidth });
     }
-  }, [selectedDeviceId, monitors, monitorNameRev, editingMonitorKey]);
+  }, [selectedDeviceId, monitors, monitorNameRev, editingMonitorKey, activeView]);
 
   useEffect(() => {
     if (!import.meta.env.DEV) {
@@ -1327,7 +1337,7 @@ function App() {
       {/* Header - Filter Manage style */}
       <header data-name="header" className="bg-surface-container-low border-b border-outline-variant/20 flex items-center px-lg h-16 w-full z-50 fixed top-0">
         {/* Logo & Title */}
-        <div className="flex items-center gap-md mr-lg">
+        <div className="flex items-center gap-md mr-lg shrink-0">
           <img
             src="/favicon.png"
             alt="icon"
@@ -1346,9 +1356,25 @@ function App() {
           </div>
         </div>
 
+        {/* 主视图切换：仅在 plan_market 开启时显示 */}
+        {planMarketEnabled && (
+          <SegmentedTabs
+            items={[
+              { id: "tuner", label: "调色" },
+              { id: "market", label: "方案广场" },
+            ]}
+            value={activeView}
+            onChange={setActiveView}
+            variant="surface"
+            size="md"
+            ariaLabel="主视图切换"
+            className="relative mr-md shrink-0"
+          />
+        )}
+
         {/* 显示器切换 - Segmented Control with sliding indicator，
             标签悬浮出现编辑图标，点击进入内联重命名（Enter/失焦保存，Esc 取消） */}
-        {monitors.length > 1 && (
+        {activeView === "tuner" && monitors.length > 1 && (
           <div data-name="monitor-tabs" className="relative flex items-center bg-surface-container-highest/60 rounded-lg p-[3px] h-8">
             {monitors.map((monitor, idx) => {
               const isSelected = selectedDeviceId === monitor.device_id;
@@ -1423,63 +1449,67 @@ function App() {
         <div className="flex-1" />
 
         <div data-name="header-actions" className="flex items-center gap-sm">
-          <button
-            data-name="restore-button"
-            onClick={handleRestore}
-            disabled={colorActionBusy || emergencyColorRecovery}
-            className="flex items-center gap-xs px-md py-sm rounded text-on-surface-variant hover:bg-surface-variant/50 transition-all active:scale-95 duration-150 disabled:opacity-40"
-          >
-            <Icon name="settings_backup_restore" className="text-[18px]" />
-            <span className="font-label-md text-label-md">重置默认</span>
-          </button>
-
-          {selectedConfig ? (
+          {activeView === "tuner" && (
             <>
               <button
-                data-name="update-button"
-                onClick={handleUpdateCurrent}
-                disabled={loading || !hasChanges}
-                className="flex items-center gap-xs px-lg py-sm rounded bg-primary text-on-primary font-bold shadow-lg shadow-primary/20 active:scale-95 duration-150 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
-                title={hasChanges ? `将颜色参数写回「${selectedConfig}」` : "当前参数与方案一致，无需更新"}
+                data-name="restore-button"
+                onClick={handleRestore}
+                disabled={colorActionBusy || emergencyColorRecovery}
+                className="flex items-center gap-xs px-md py-sm rounded text-on-surface-variant hover:bg-surface-variant/50 transition-all active:scale-95 duration-150 disabled:opacity-40"
               >
-                <Icon name="save" className="text-[18px]" />
-                <span className="font-label-md text-label-md">更新方案</span>
+                <Icon name="settings_backup_restore" className="text-[18px]" />
+                <span className="font-label-md text-label-md">重置默认</span>
               </button>
+
+              {selectedConfig ? (
+                <>
+                  <button
+                    data-name="update-button"
+                    onClick={handleUpdateCurrent}
+                    disabled={loading || !hasChanges}
+                    className="flex items-center gap-xs px-lg py-sm rounded bg-primary text-on-primary font-bold shadow-lg shadow-primary/20 active:scale-95 duration-150 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+                    title={hasChanges ? `将颜色参数写回「${selectedConfig}」` : "当前参数与方案一致，无需更新"}
+                  >
+                    <Icon name="save" className="text-[18px]" />
+                    <span className="font-label-md text-label-md">更新方案</span>
+                  </button>
+                  <button
+                    data-name="save-as-button"
+                    onClick={() => setShowSaveModal(true)}
+                    disabled={loading}
+                    className="flex items-center gap-xs px-md py-sm rounded border border-outline-variant/50 text-on-surface hover:bg-surface-variant/50 active:scale-95 duration-150 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+                    title="将当前颜色参数另存为新方案"
+                  >
+                    <Icon name="add" className="text-[18px]" />
+                    <span className="font-label-md text-label-md">另存为</span>
+                  </button>
+                </>
+              ) : (
+                <button
+                  data-name="save-button"
+                  onClick={() => setShowSaveModal(true)}
+                  disabled={loading || !hasChanges}
+                  className="flex items-center gap-xs px-lg py-sm rounded bg-primary text-on-primary font-bold shadow-lg shadow-primary/20 active:scale-95 duration-150 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <Icon name="save" className="text-[18px]" />
+                  <span className="font-label-md text-label-md">保存方案</span>
+                </button>
+              )}
+
+              <div className="w-[1px] h-6 bg-outline-variant/30 mx-sm"></div>
+
               <button
-                data-name="save-as-button"
-                onClick={() => setShowSaveModal(true)}
-                disabled={loading}
-                className="flex items-center gap-xs px-md py-sm rounded border border-outline-variant/50 text-on-surface hover:bg-surface-variant/50 active:scale-95 duration-150 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
-                title="将当前颜色参数另存为新方案"
+                data-name="icc-effect-preview-button"
+                onClick={() => void handleCaptureIccPreview()}
+                disabled={capturingIccPreview}
+                className="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-primary/10 hover:text-primary transition-colors disabled:opacity-50"
+                title={capturingIccPreview ? "正在生成模拟效果图" : "生成当前显示效果模拟图"}
+                aria-label="生成当前显示效果模拟图"
               >
-                <Icon name="add" className="text-[18px]" />
-                <span className="font-label-md text-label-md">另存为</span>
+                <Icon name="photo_camera" className="text-[20px]" />
               </button>
             </>
-          ) : (
-            <button
-              data-name="save-button"
-              onClick={() => setShowSaveModal(true)}
-              disabled={loading || !hasChanges}
-              className="flex items-center gap-xs px-lg py-sm rounded bg-primary text-on-primary font-bold shadow-lg shadow-primary/20 active:scale-95 duration-150 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              <Icon name="save" className="text-[18px]" />
-              <span className="font-label-md text-label-md">保存方案</span>
-            </button>
           )}
-
-          <div className="w-[1px] h-6 bg-outline-variant/30 mx-sm"></div>
-
-          <button
-            data-name="icc-effect-preview-button"
-            onClick={() => void handleCaptureIccPreview()}
-            disabled={capturingIccPreview}
-            className="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-primary/10 hover:text-primary transition-colors disabled:opacity-50"
-            title={capturingIccPreview ? "正在生成模拟效果图" : "生成当前显示效果模拟图"}
-            aria-label="生成当前显示效果模拟图"
-          >
-            <Icon name="photo_camera" className="text-[20px]" />
-          </button>
 
           <AnnouncementBell
             items={ann.visibleItems}
@@ -1574,8 +1604,11 @@ function App() {
         showToast={showToast}
       />
 
-      {/* Main Content — 三列等高，底部卡片底边对齐 */}
-      <main data-name="main-content" className="pt-16 h-screen overflow-hidden">
+      {/* Main Content — 三列等高，底部卡片底边对齐；切到方案广场时用 hidden 保活未保存滑块状态 */}
+      <main
+        data-name="main-content"
+        className={activeView === "tuner" ? "pt-16 h-screen overflow-hidden" : "hidden"}
+      >
         <div className="grid grid-cols-12 h-full gap-md p-md items-stretch">
           <div data-name="profile-panel" className="col-span-3 flex flex-col min-h-0 h-full">
             <ProfileList
@@ -1678,6 +1711,37 @@ function App() {
           </div>
         </div>
       </main>
+
+      {activeView === "market" && planMarketEnabled ? (
+        <PlanMarketView
+          publishEnabled={planMarketPublishEnabled}
+          session={session}
+          apiEnv={featureFlags.runtimeEnv?.apiEnv ?? serverEnv().apiEnv}
+          configs={configs}
+          currentColor={{
+            brightness,
+            contrast,
+            gamma,
+            digitalVibrance,
+            rgbR,
+            rgbG,
+            rgbB,
+          }}
+          currentResolution={includeResolution ? currentResolution : null}
+          activeProfile={activeProfile}
+          selectedDeviceId={selectedDeviceId}
+          onOpenLogin={() => setShowAuthModal(true)}
+          onPlanImported={async (_name, importedIcc) => {
+            await refreshConfigs();
+            if (importedIcc) setIccRefreshKey((value) => value + 1);
+          }}
+          onApplyImportedConfig={async (name) => {
+            const cfg = await invoke<ColorConfig>("load_config", { name });
+            await handleConfigLoad(cfg);
+          }}
+          showToast={showToast}
+        />
+      ) : null}
 
       <SaveModal
         open={showSaveModal}
