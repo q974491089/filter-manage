@@ -1024,6 +1024,392 @@ pub async fn auth_market_request(
     result
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlanMarketAuthMode {
+    None,
+    Optional,
+    Required,
+}
+
+fn parse_plan_market_auth_mode(raw: Option<String>) -> Result<PlanMarketAuthMode, String> {
+    match raw.as_deref().unwrap_or("optional") {
+        "none" => Ok(PlanMarketAuthMode::None),
+        "optional" => Ok(PlanMarketAuthMode::Optional),
+        "required" => Ok(PlanMarketAuthMode::Required),
+        _ => Err("validation_failed:不支持的鉴权模式".into()),
+    }
+}
+
+fn valid_plan_market_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && !matches!(
+            id,
+            "categories" | "mine" | "favorites" | "check-icc" | "upload-token"
+        )
+}
+
+fn plan_market_url(scope: &Scope, method: &str, path: &str) -> Result<reqwest::Url, String> {
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || path.contains('\\')
+        || path.contains('#')
+        || path.len() > 1024
+        || path.chars().any(|c| c.is_control())
+    {
+        return Err("不支持的方案广场请求地址".into());
+    }
+    let raw_path = path.split_once('?').map(|(p, _)| p).unwrap_or(path);
+    let raw_path_lower = raw_path.to_ascii_lowercase();
+    if raw_path.contains("..")
+        || raw_path.contains("//")
+        || raw_path_lower.contains("%2e")
+        || raw_path_lower.contains("%2f")
+        || raw_path_lower.contains("%5c")
+    {
+        return Err("不支持的方案广场请求地址".into());
+    }
+    let base = reqwest::Url::parse(&scope.base).map_err(|_| "接口环境地址无效".to_string())?;
+    let url = base
+        .join(path)
+        .map_err(|_| "不支持的方案广场请求地址".to_string())?;
+    if url.origin() != base.origin() || url.fragment().is_some() || url.path() != raw_path {
+        return Err("不支持的方案广场请求地址".into());
+    }
+    let rest = url
+        .path()
+        .strip_prefix("/api/market/plans")
+        .ok_or_else(|| "不支持的方案广场请求".to_string())?;
+    let allowed = match (method, rest) {
+        ("GET", "") => {
+            let pairs: Vec<_> = url.query_pairs().collect();
+            pairs.len() <= 16
+                && pairs.iter().all(|(key, _)| {
+                    matches!(
+                        key.as_ref(),
+                        "q" | "parentCategory"
+                            | "category"
+                            | "hasIcc"
+                            | "sort"
+                            | "limit"
+                            | "offset"
+                    )
+                })
+        }
+        ("GET", "/categories") => url.query().is_none(),
+        ("GET", "/mine" | "/favorites") => {
+            let pairs: Vec<_> = url.query_pairs().collect();
+            pairs.len() <= 8
+                && pairs
+                    .iter()
+                    .all(|(key, _)| matches!(key.as_ref(), "limit" | "offset"))
+        }
+        ("POST", "" | "/check-icc" | "/upload-token") => url.query().is_none(),
+        _ => {
+            if url.query().is_some() {
+                false
+            } else if let Some(sub) = rest.strip_prefix('/') {
+                let mut parts = sub.split('/');
+                match (parts.next(), parts.next(), parts.next()) {
+                    (Some(id), None, None) if valid_plan_market_id(id) => {
+                        matches!(method, "GET" | "PATCH" | "DELETE")
+                    }
+                    (Some(id), Some(action), None) if valid_plan_market_id(id) => matches!(
+                        (method, action),
+                        ("POST", "import" | "like" | "favorite" | "reports")
+                            | ("DELETE", "like" | "favorite")
+                    ),
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+    };
+    if !allowed {
+        return Err("不支持的方案广场请求".into());
+    }
+    Ok(url)
+}
+
+fn plan_market_route_requires_publish(method: &str, url_path: &str) -> bool {
+    match (method, url_path) {
+        (
+            "POST",
+            "/api/market/plans" | "/api/market/plans/check-icc" | "/api/market/plans/upload-token",
+        ) => true,
+        ("PATCH" | "DELETE", path) => path
+            .strip_prefix("/api/market/plans/")
+            .is_some_and(|rest| !rest.contains('/')),
+        _ => false,
+    }
+}
+
+fn format_plan_market_error(status: u16, body: &Value) -> String {
+    let code = body
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let field = body
+        .get("field")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let message = body
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match (code, status) {
+        (Some("content_rejected"), _) => {
+            let msg = message.unwrap_or("内容包含违规词，请修改后重试");
+            format!("content_rejected:{field}:{msg}")
+        }
+        (Some("feature_disabled"), _) | (_, 503) => {
+            let msg = message.unwrap_or("方案广场暂未开放");
+            format!("feature_disabled:{msg}")
+        }
+        (Some("unauthorized"), _) | (_, 401) => {
+            let msg = message.unwrap_or("登录已失效，请重新登录");
+            format!("unauthorized:{msg}")
+        }
+        (Some("rate_limited"), _) | (_, 429) => {
+            let msg = message.unwrap_or("操作过于频繁，请稍后再试");
+            format!("rate_limited:{msg}")
+        }
+        (Some("duplicate"), _) | (_, 409) => {
+            let msg = message.unwrap_or("请勿重复操作");
+            format!("duplicate:{msg}")
+        }
+        (Some("forbidden"), _) | (_, 403) => {
+            let msg = message.unwrap_or("没有权限执行该操作");
+            format!("forbidden:{msg}")
+        }
+        (Some("not_found"), _) | (_, 404) => {
+            let msg = message.unwrap_or("内容不存在或已下架");
+            format!("not_found:{msg}")
+        }
+        (Some("validation_failed"), _) | (_, 400) => {
+            let msg = message.unwrap_or("请求参数无效，请检查后重试");
+            format!("validation_failed:{msg}")
+        }
+        _ => message.unwrap_or("请求失败，请稍后再试").to_string(),
+    }
+}
+
+async fn plan_market_api_error(resp: reqwest::Response) -> String {
+    let status = resp.status().as_u16();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    format_plan_market_error(status, &body)
+}
+
+fn plan_market_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "无法创建方案广场网络连接".into())
+}
+
+async fn send_plan_market_http(
+    http: &reqwest::Client,
+    method: reqwest::Method,
+    url: reqwest::Url,
+    body: Option<&Value>,
+    token: Option<&str>,
+) -> Result<reqwest::Response, String> {
+    let mut request = http.request(method.clone(), url);
+    if let Some(bearer) = token {
+        request = request.bearer_auth(bearer);
+    }
+    if matches!(method, reqwest::Method::POST | reqwest::Method::PATCH) {
+        if let Some(payload) = body.filter(|v| !v.is_null()) {
+            request = request.json(payload);
+        }
+    }
+    request
+        .send()
+        .await
+        .map_err(|_| "网络请求失败，请检查网络后重试".to_string())
+}
+
+async fn parse_plan_market_json(response: reqwest::Response) -> Result<Value, String> {
+    const MAX_PLAN_MARKET_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+    if response.status() == reqwest::StatusCode::NO_CONTENT {
+        return Ok(Value::Null);
+    }
+    if response
+        .content_length()
+        .is_some_and(|size| size > MAX_PLAN_MARKET_RESPONSE_BYTES as u64)
+    {
+        return Err("方案广场响应超过大小限制".into());
+    }
+    let mut response = response;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "读取方案广场响应失败".to_string())?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_PLAN_MARKET_RESPONSE_BYTES {
+            return Err("方案广场响应超过大小限制".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "无法解析方案广场响应".into())
+}
+
+async fn plan_market_request_inner(
+    scope: &Scope,
+    method: String,
+    path: String,
+    body: Option<Value>,
+    auth_mode: PlanMarketAuthMode,
+    market_enabled: bool,
+    publish_enabled: bool,
+) -> Result<Value, String> {
+    let method_upper = method.to_uppercase();
+    let url = plan_market_url(scope, &method_upper, &path)?;
+    if !market_enabled {
+        return Err("feature_disabled:方案广场暂未开放".into());
+    }
+    if plan_market_route_requires_publish(&method_upper, url.path()) && !publish_enabled {
+        return Err("feature_disabled:方案发布暂未开放".into());
+    }
+    let req_method = match method_upper.as_str() {
+        "GET" => reqwest::Method::GET,
+        "POST" => reqwest::Method::POST,
+        "PATCH" => reqwest::Method::PATCH,
+        "DELETE" => reqwest::Method::DELETE,
+        _ => return Err("不支持的方案广场请求".into()),
+    };
+    let http = plan_market_client()?;
+
+    match auth_mode {
+        PlanMarketAuthMode::None => {
+            let response =
+                send_plan_market_http(&http, req_method, url, body.as_ref(), None).await?;
+            if !response.status().is_success() {
+                return Err(plan_market_api_error(response).await);
+            }
+            parse_plan_market_json(response).await
+        }
+        PlanMarketAuthMode::Optional => {
+            let token = if crate::features::client_login_enabled() {
+                let _guard = AUTH_LOCK.lock().await;
+                if let Err(err) = cleanup_legacy() {
+                    eprintln!("[plan-market] optional auth legacy cleanup failed: {err}");
+                }
+                match usable_stored(scope) {
+                    Ok(Some(session)) => Some(session.token),
+                    Ok(None) => None,
+                    Err(err) => {
+                        eprintln!(
+                            "[plan-market] optional auth unavailable, falling back to anonymous: {err}"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let response = send_plan_market_http(
+                &http,
+                req_method.clone(),
+                url.clone(),
+                body.as_ref(),
+                token.as_deref(),
+            )
+            .await?;
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED
+                && token.is_some()
+                && req_method == reqwest::Method::GET
+            {
+                // Optional GET degrades gracefully to anonymous so a stale token never breaks public browsing.
+                let retry =
+                    send_plan_market_http(&http, req_method, url, body.as_ref(), None).await?;
+                if !retry.status().is_success() {
+                    return Err(plan_market_api_error(retry).await);
+                }
+                return parse_plan_market_json(retry).await;
+            }
+            if !response.status().is_success() {
+                return Err(plan_market_api_error(response).await);
+            }
+            parse_plan_market_json(response).await
+        }
+        PlanMarketAuthMode::Required => {
+            let _guard = AUTH_LOCK.lock().await;
+            cleanup_legacy()?;
+            if !crate::features::client_login_enabled() {
+                return Err("unauthorized:请先登录".into());
+            }
+            let Some(stored) = usable_stored(scope)? else {
+                return Err("unauthorized:请先登录".into());
+            };
+            let response = send_plan_market_http(
+                &http,
+                req_method,
+                url,
+                body.as_ref(),
+                Some(&stored.token),
+            )
+            .await?;
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                return match authenticated_response(scope, response).await {
+                    Ok(_) => Err("unauthorized:登录已失效，请重新登录".into()),
+                    Err(err) => Err(err),
+                };
+            }
+            if !response.status().is_success() {
+                let err = plan_market_api_error(response).await;
+                if err.starts_with("unauthorized:") {
+                    return Err(invalidate(scope, err.trim_start_matches("unauthorized:")));
+                }
+                return Err(err);
+            }
+            parse_plan_market_json(response).await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn plan_market_request(
+    app: tauri::AppHandle,
+    method: String,
+    path: String,
+    body: Option<Value>,
+    auth_mode: Option<String>,
+) -> Result<Value, String> {
+    let mode = parse_plan_market_auth_mode(auth_mode)?;
+    let scope = Scope::current();
+    let result = plan_market_request_inner(
+        &scope,
+        method,
+        path,
+        body,
+        mode,
+        crate::features::plan_market_enabled(),
+        crate::features::plan_market_publish_enabled(),
+    )
+    .await;
+    if mode == PlanMarketAuthMode::Required {
+        if let Err(err) = &result {
+            emit_invalidation(&app, &scope, err);
+        }
+    }
+    result
+}
+
 // 云同步只持有账号/环境身份，实际 Bearer 在每次请求时重新从安全存储读取。
 // 令牌刷新可继续；新登录、退出和环境切换会使旧操作代号失效。
 #[derive(Clone)]

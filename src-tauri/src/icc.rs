@@ -2341,53 +2341,108 @@ fn install_icc_bytes(bytes: &[u8], stem: &str, tag: &str) -> Result<String, Stri
     }
 }
 
-/// 从 ICC 市场下载并安装一份配置。
-///
-/// 只接受市场服务自己的配置 id（不接收任意 URL），下载地址由后端拼接，
-/// 避免这个命令变成通用的“任意地址下载器”。文件名取自标题，写入系统 ICC
-/// 目录；同名且内容一致视为已导入，同名但内容不同则自动加序号。
-#[tauri::command]
-pub async fn import_market_icc(id: String, title: String) -> Result<String, String> {
-    let market_api = crate::server_env::market_api_base();
-
-    if id.is_empty()
-        || id.len() > 64
-        || !id
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() || c == '-')
+/// 校验方案广场方案 ID（1..=64 位 ASCII 字母/数字/`-`/`_`），防止路径穿越或任意 URL 拼接。
+fn validate_plan_id(plan_id: &str) -> Result<(), String> {
+    if plan_id.is_empty()
+        || plan_id.len() > 64
+        || !plan_id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
     {
-        return Err("无效的市场配置 ID".to_string());
+        return Err("无效的方案标识".to_string());
     }
+    Ok(())
+}
 
-    let url = format!("{market_api}/api/market/icc/{id}/download");
+/// 剥离末尾大小写不敏感的 `.icc`/`.icm` 扩展名（UTF-8 安全）。
+fn strip_icc_extension(name: &str) -> &str {
+    let trimmed = name.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 4 {
+        let tail = &bytes[bytes.len() - 4..];
+        if tail.eq_ignore_ascii_case(b".icc") || tail.eq_ignore_ascii_case(b".icm") {
+            return &trimmed[..trimmed.len() - 4];
+        }
+    }
+    trimmed
+}
+
+async fn download_plan_icc_bytes_from_base(base: &str, plan_id: &str) -> Result<Vec<u8>, String> {
+    validate_plan_id(plan_id)?;
+
+    let url = format!("{base}/api/market/plans/{plan_id}/icc");
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| format!("下载客户端初始化失败: {}", e))?;
 
-    let resp = client
+    let mut resp = client
         .get(&url)
         .send()
         .await
         .map_err(|e| format!("下载失败: {}", e))?;
     if !resp.status().is_success() {
-        return Err(format!("下载失败: HTTP {}", resp.status()));
+        return match resp.status() {
+            reqwest::StatusCode::SERVICE_UNAVAILABLE => {
+                Err("feature_disabled:方案广场暂未开放".to_string())
+            }
+            reqwest::StatusCode::NOT_FOUND => Err("not_found:未找到该方案对应的 ICC 文件".to_string()),
+            status => Err(format!("下载失败: HTTP {}", status)),
+        };
     }
     if let Some(len) = resp.content_length() {
-        if len as usize > MAX_ICC_BYTES {
+        if len > MAX_ICC_BYTES as u64 {
             return Err("配置文件超过 2 MB".to_string());
         }
     }
 
-    let bytes = resp
-        .bytes()
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("读取配置失败: {}", e))?;
+        .map_err(|e| format!("读取配置失败: {}", e))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_ICC_BYTES {
+            return Err("配置文件超过 2 MB".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.len() > MAX_ICC_BYTES {
+        return Err("配置文件超过 2 MB".to_string());
+    }
     validate_icc_bytes(&bytes)?;
+    Ok(bytes)
+}
 
-    let stem = sanitize_icc_file_stem(&title, &id);
-    install_icc_bytes(&bytes, &stem, "market")
+async fn download_plan_icc_bytes(plan_id: &str) -> Result<Vec<u8>, String> {
+    validate_plan_id(plan_id)?;
+    if !crate::features::plan_market_enabled() {
+        return Err("feature_disabled:方案广场暂未开放".to_string());
+    }
+    let market_api = crate::server_env::market_api_base();
+    download_plan_icc_bytes_from_base(market_api, plan_id).await
+}
+
+/// 从方案广场下载并安装方案关联的 ICC 配置文件到系统色彩目录。
+///
+/// 只接受合法 `plan_id`（不接受任意 URL），下载后校验大小与 `acsp` 魔数，
+/// 复用 `install_icc_bytes` 完成文件锁保护、同内容去重、同名加序号并触发云同步通知。
+#[tauri::command]
+pub async fn import_market_plan_icc(
+    plan_id: String,
+    file_name: String,
+) -> Result<String, String> {
+    let bytes = download_plan_icc_bytes(&plan_id).await?;
+    let stem = sanitize_icc_file_stem(strip_icc_extension(&file_name), &plan_id);
+    install_icc_bytes(&bytes, &stem, "plan-market")
+}
+
+/// 从方案广场按 `plan_id` 下载并校验 ICC 字节，返回标准 Base64 供详情页模拟预览渲染（不落盘）。
+#[tauri::command]
+pub async fn fetch_market_plan_icc_base64(plan_id: String) -> Result<String, String> {
+    let bytes = download_plan_icc_bytes(&plan_id).await?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(&bytes))
 }
 
 /// 读取系统 ICC 目录里的一份配置，供分享流程计算 sha256 并上传。
@@ -2977,5 +3032,116 @@ mod delete_icc_tests {
         // Second delete returns not-found cleanly
         assert!(delete_icc_in_dir(&dir, "FPS-Bright.icc", &mut store).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod plan_market_icc_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn minimal_valid_icc() -> Vec<u8> {
+        let mut bytes = vec![0u8; 128];
+        bytes[0..4].copy_from_slice(&(128u32).to_be_bytes());
+        bytes[36..40].copy_from_slice(b"acsp");
+        bytes
+    }
+
+    #[test]
+    fn validate_plan_id_rejects_traversal_and_empty() {
+        assert!(validate_plan_id("550e8400-e29b-41d4-a716-446655440000").is_ok());
+        assert!(validate_plan_id("plan_ABC-09").is_ok());
+        assert!(validate_plan_id(&"a".repeat(64)).is_ok());
+
+        for bad in [
+            "",
+            "../secret",
+            "a/b",
+            r"a\b",
+            "plan?x=1",
+            "plan#frag",
+            "bad.id",
+            "中文id",
+        ] {
+            assert!(validate_plan_id(bad).is_err(), "accepted invalid id {bad:?}");
+        }
+        assert!(validate_plan_id(&"a".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn strip_icc_extension_handles_ascii_and_utf8_names() {
+        assert_eq!(strip_icc_extension("CS2-Pro.icc"), "CS2-Pro");
+        assert_eq!(strip_icc_extension("CS2-Pro.ICM"), "CS2-Pro");
+        assert_eq!(strip_icc_extension("  中文方案.ICC  "), "中文方案");
+        assert_eq!(strip_icc_extension("中文"), "中文");
+        assert_eq!(strip_icc_extension(".icc"), "");
+        assert_eq!(strip_icc_extension("no-ext"), "no-ext");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn download_plan_icc_bytes_validates_payload_and_maps_errors() {
+        let valid_icc = minimal_valid_icc();
+        let bad_icc = vec![0u8; 128];
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+
+        let valid_clone = valid_icc.clone();
+        let server = std::thread::spawn(move || {
+            let responses: Vec<(u16, Option<usize>, Vec<u8>)> = vec![
+                (200, Some(valid_clone.len()), valid_clone),
+                (200, Some(bad_icc.len()), bad_icc),
+                (503, Some(0), Vec::new()),
+                (200, Some(MAX_ICC_BYTES + 1), Vec::new()),
+            ];
+            let mut paths = Vec::new();
+            for (status, declared_len, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                    .unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap();
+                let head = String::from_utf8_lossy(&buf[..n]);
+                paths.push(head.lines().next().unwrap_or("").to_string());
+                let len_header = declared_len.unwrap_or(body.len());
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 {status} test\r\nContent-Type: application/octet-stream\r\nContent-Length: {len_header}\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                );
+                if !body.is_empty() {
+                    let _ = stream.write_all(&body);
+                }
+            }
+            paths
+        });
+
+        let downloaded = download_plan_icc_bytes_from_base(&base, "plan-01")
+            .await
+            .unwrap();
+        assert_eq!(downloaded, valid_icc);
+
+        let bad_err = download_plan_icc_bytes_from_base(&base, "plan-02")
+            .await
+            .unwrap_err();
+        assert!(bad_err.contains("不是有效的 ICC"));
+
+        let disabled_err = download_plan_icc_bytes_from_base(&base, "plan-03")
+            .await
+            .unwrap_err();
+        assert_eq!(disabled_err, "feature_disabled:方案广场暂未开放");
+
+        let oversize_err = download_plan_icc_bytes_from_base(&base, "plan-04")
+            .await
+            .unwrap_err();
+        assert!(oversize_err.contains("2 MB"));
+
+        let paths = server.join().unwrap();
+        assert_eq!(paths[0], "GET /api/market/plans/plan-01/icc HTTP/1.1");
+        assert_eq!(paths[1], "GET /api/market/plans/plan-02/icc HTTP/1.1");
+        assert_eq!(paths[2], "GET /api/market/plans/plan-03/icc HTTP/1.1");
+        assert_eq!(paths[3], "GET /api/market/plans/plan-04/icc HTTP/1.1");
     }
 }

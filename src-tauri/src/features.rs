@@ -47,6 +47,8 @@ const CACHE_FILE: &str = "feature-flags.json";
 const NVIDIA_BACKEND_FLAG: &str = "nvidia_color_backend";
 const CLIENT_LOGIN_FLAG: &str = "client_login";
 const CLOUD_SYNC_FLAG: &str = "cloud_sync";
+const PLAN_MARKET_FLAG: &str = "plan_market";
+const PLAN_MARKET_PUBLISH_FLAG: &str = "plan_market_publish";
 
 #[derive(Default)]
 struct NvidiaBackendGate {
@@ -144,6 +146,42 @@ impl ClientFeatureGate {
     }
 }
 
+#[derive(Default)]
+struct PlanMarketGate {
+    env: String,
+    generation: u64,
+    market_enabled: bool,
+    publish_enabled: bool,
+}
+
+impl PlanMarketGate {
+    fn is_market_enabled(&self, current_env: &str) -> bool {
+        self.market_enabled && self.env == current_env
+    }
+
+    fn is_publish_enabled(&self, current_env: &str) -> bool {
+        self.market_enabled && self.publish_enabled && self.env == current_env
+    }
+
+    fn commit(
+        &mut self,
+        requested_env: &str,
+        current_env: &str,
+        generation: u64,
+        market_enabled: bool,
+        publish_enabled: bool,
+    ) -> bool {
+        if self.generation != generation || requested_env != current_env {
+            return false;
+        }
+        self.env = requested_env.into();
+        self.market_enabled = market_enabled;
+        // plan_market_publish is a child of plan_market: disabling parent cascades publish off.
+        self.publish_enabled = market_enabled && publish_enabled;
+        true
+    }
+}
+
 // Cached flags may paint the UI, but only a fresh, current-environment remote
 // result may authorize the experimental driver path. Late fetches cannot reopen
 // a gate closed by a newer result or a server-environment change.
@@ -158,6 +196,13 @@ static CLIENT_FEATURE_GATE: Mutex<ClientFeatureGate> = Mutex::new(ClientFeatureG
     generation: 0,
     client_login_enabled: None,
     cloud_sync_enabled: None,
+});
+
+static PLAN_MARKET_GATE: Mutex<PlanMarketGate> = Mutex::new(PlanMarketGate {
+    env: String::new(),
+    generation: 0,
+    market_enabled: false,
+    publish_enabled: false,
 });
 
 pub(crate) fn nvidia_color_backend_enabled() -> bool {
@@ -177,6 +222,32 @@ pub(crate) fn cloud_sync_enabled() -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     gate.resolve_cloud_sync(&current_env(), cfg!(debug_assertions))
+}
+
+pub(crate) fn plan_market_enabled() -> bool {
+    let gate = PLAN_MARKET_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    gate.is_market_enabled(&current_env())
+}
+
+pub(crate) fn plan_market_publish_enabled() -> bool {
+    let gate = PLAN_MARKET_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    gate.is_publish_enabled(&current_env())
+}
+
+fn publish_plan_market_gate(
+    env: &str,
+    generation: u64,
+    market_enabled: bool,
+    publish_enabled: bool,
+) -> bool {
+    let mut gate = PLAN_MARKET_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    gate.commit(env, &current_env(), generation, market_enabled, publish_enabled)
 }
 
 fn publish_client_feature_gate(
@@ -346,6 +417,13 @@ pub async fn fetch_feature_flags() -> Result<FeatureFlagsResult, String> {
         gate.generation = gate.generation.wrapping_add(1);
         gate.generation
     };
+    let plan_market_generation = {
+        let mut gate = PLAN_MARKET_GATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        gate.generation = gate.generation.wrapping_add(1);
+        gate.generation
+    };
     let fallback_on_unavailable = if cfg!(debug_assertions) {
         None
     } else {
@@ -359,6 +437,7 @@ pub async fn fetch_feature_flags() -> Result<FeatureFlagsResult, String> {
             fallback_on_unavailable,
             fallback_on_unavailable,
         );
+        publish_plan_market_gate(&requested_env, plan_market_generation, false, false);
         return Err("feature flags 服务不可达".into());
     };
     // 响应结构可疑（flags 为空）按失败处理：宁可让前端隐藏入口
@@ -370,6 +449,7 @@ pub async fn fetch_feature_flags() -> Result<FeatureFlagsResult, String> {
             fallback_on_unavailable,
             fallback_on_unavailable,
         );
+        publish_plan_market_gate(&requested_env, plan_market_generation, false, false);
         return Err("feature flags 响应为空".into());
     }
     let enabled = payload
@@ -379,6 +459,16 @@ pub async fn fetch_feature_flags() -> Result<FeatureFlagsResult, String> {
         .unwrap_or(false);
     let login_enabled = payload.flags.get(CLIENT_LOGIN_FLAG).copied();
     let sync_enabled = payload.flags.get(CLOUD_SYNC_FLAG).copied();
+    let plan_market_open = payload
+        .flags
+        .get(PLAN_MARKET_FLAG)
+        .copied()
+        .unwrap_or(false);
+    let plan_market_publish_open = payload
+        .flags
+        .get(PLAN_MARKET_PUBLISH_FLAG)
+        .copied()
+        .unwrap_or(false);
     if !publish_nvidia_gate(&requested_env, generation, enabled, color_generation).await {
         return Err("feature flags 查询已被更新的请求或环境切换替代".into());
     }
@@ -387,6 +477,14 @@ pub async fn fetch_feature_flags() -> Result<FeatureFlagsResult, String> {
         client_generation,
         login_enabled,
         sync_enabled,
+    ) {
+        return Err("feature flags 查询已被更新的请求或环境切换替代".into());
+    }
+    if !publish_plan_market_gate(
+        &requested_env,
+        plan_market_generation,
+        plan_market_open,
+        plan_market_publish_open,
     ) {
         return Err("feature flags 查询已被更新的请求或环境切换替代".into());
     }
@@ -463,5 +561,45 @@ mod nvidia_gate_tests {
         // Cross-environment result cannot authorize the new environment.
         let cross = gate.commit("production", "staging", 3, Some(true), Some(true), false);
         assert!(!cross.committed);
+    }
+
+    #[test]
+    fn plan_market_gate_requires_explicit_true_and_cascades_publish() {
+        let mut gate = PlanMarketGate::default();
+        assert!(!gate.is_market_enabled("production"));
+        assert!(!gate.is_publish_enabled("production"));
+        assert!(!gate.is_market_enabled("staging"));
+        assert!(!gate.is_publish_enabled("staging"));
+
+        // Market enabled, publish disabled.
+        assert!(gate.commit("production", "production", 0, true, false));
+        assert!(gate.is_market_enabled("production"));
+        assert!(!gate.is_publish_enabled("production"));
+        // Other environment stays closed.
+        assert!(!gate.is_market_enabled("staging"));
+        assert!(!gate.is_publish_enabled("staging"));
+
+        // Both enabled opens publish for the committed environment only.
+        gate.generation = 1;
+        assert!(gate.commit("production", "production", 1, true, true));
+        assert!(gate.is_market_enabled("production"));
+        assert!(gate.is_publish_enabled("production"));
+        assert!(!gate.is_publish_enabled("staging"));
+
+        // Parent false cascades publish false even when publish=true is passed.
+        gate.generation = 2;
+        assert!(gate.commit("production", "production", 2, false, true));
+        assert!(!gate.is_market_enabled("production"));
+        assert!(!gate.is_publish_enabled("production"));
+
+        // Stale generation cannot reopen a newer closed gate.
+        assert!(!gate.commit("production", "production", 1, true, true));
+        assert!(!gate.is_market_enabled("production"));
+        assert!(!gate.is_publish_enabled("production"));
+
+        // Cross-env commit is rejected.
+        assert!(!gate.commit("staging", "production", 2, true, true));
+        assert!(!gate.is_market_enabled("production"));
+        assert!(!gate.is_market_enabled("staging"));
     }
 }

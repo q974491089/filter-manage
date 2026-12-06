@@ -719,3 +719,382 @@ fn saved_login_isolates_environments_verifies_email_and_syncs_security_updates()
     clear_saved_login(&scope.0).unwrap();
     assert!(load_saved_login(&scope.0).unwrap().is_none());
 }
+
+fn mock_server_per_request(
+    replies: Vec<(bool, u16, Value)>,
+) -> (String, std::thread::JoinHandle<Vec<(String, Value)>>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let thread = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for (expected_bearer, status, body) in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let (header_end, content_length) = loop {
+                let count = stream.read(&mut chunk).unwrap();
+                assert!(count > 0);
+                raw.extend_from_slice(&chunk[..count]);
+                if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&raw[..end]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|n| n.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    break (end + 4, length);
+                }
+            };
+            while raw.len() < header_end + content_length {
+                let count = stream.read(&mut chunk).unwrap();
+                assert!(count > 0);
+                raw.extend_from_slice(&chunk[..count]);
+            }
+            let headers = String::from_utf8_lossy(&raw[..header_end]).to_string();
+            assert_eq!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer "),
+                expected_bearer,
+                "unexpected authentication header state for {}",
+                headers.lines().next().unwrap_or("")
+            );
+            let payload = if content_length > 0 {
+                serde_json::from_slice(&raw[header_end..header_end + content_length]).unwrap()
+            } else {
+                Value::Null
+            };
+            requests.push((headers.lines().next().unwrap().to_string(), payload));
+            let body = serde_json::to_vec(&body).unwrap();
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status} test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            stream.write_all(&body).unwrap();
+        }
+        requests
+    });
+    (base, thread)
+}
+
+#[test]
+fn plan_market_url_allows_only_expected_plan_routes() {
+    let scope = TestScope::new("https://filter-manage-admin-staging.xyls.us.kg");
+
+    for (method, path) in [
+        ("GET", "/api/market/plans"),
+        (
+            "GET",
+            "/api/market/plans?q=cs2&parentCategory=gaming&category=cs2&hasIcc=true&sort=featured&limit=24&offset=0",
+        ),
+        ("GET", "/api/market/plans/categories"),
+        ("GET", "/api/market/plans/mine"),
+        ("GET", "/api/market/plans/mine?limit=50&offset=0"),
+        ("GET", "/api/market/plans/favorites?limit=20&offset=20"),
+        ("GET", "/api/market/plans/550e8400-e29b-41d4-a716-446655440000"),
+        ("POST", "/api/market/plans"),
+        ("POST", "/api/market/plans/check-icc"),
+        ("POST", "/api/market/plans/upload-token"),
+        ("POST", "/api/market/plans/abc_123-XYZ/import"),
+        ("POST", "/api/market/plans/abc-123/like"),
+        ("DELETE", "/api/market/plans/abc-123/like"),
+        ("POST", "/api/market/plans/abc-123/favorite"),
+        ("DELETE", "/api/market/plans/abc-123/favorite"),
+        ("POST", "/api/market/plans/abc-123/reports"),
+        ("PATCH", "/api/market/plans/abc-123"),
+        ("DELETE", "/api/market/plans/abc-123"),
+    ] {
+        assert!(
+            plan_market_url(&scope.0, method, path).is_ok(),
+            "expected valid plan market route to be allowed: {method} {path}"
+        );
+    }
+
+    let overlong_path = format!("/api/market/plans?q={}", "a".repeat(1020));
+    let overlong_id = format!("/api/market/plans/{}", "a".repeat(65));
+    for (method, path) in [
+        ("GET", "api/market/plans"),
+        ("GET", "//evil.example/api/market/plans"),
+        ("GET", "https://evil.example/api/market/plans"),
+        ("GET", "/api/internal/icc/users"),
+        ("GET", "/api/market/submissions"),
+        ("POST", "/api/market/plans/../auth/logout"),
+        ("GET", "/api/market/plans/%2e%2e/auth/logout"),
+        ("GET", "/api/market/plans\\..\\auth"),
+        ("GET", "/api/market/plans#fragment"),
+        ("GET", "/api/market/plans?token=secret"),
+        ("GET", "/api/market/plans/categories?limit=10"),
+        ("GET", "/api/market/plans/abc-123/icc"),
+        ("PUT", "/api/market/plans/abc-123"),
+        ("POST", "/api/market/plans/abc-123"),
+        ("DELETE", "/api/market/plans/mine"),
+        ("PATCH", "/api/market/plans/upload-token"),
+        ("GET", "/api/market/plans/"),
+        ("GET", "/api/market/plans/bad.id"),
+        ("GET", overlong_path.as_str()),
+        ("GET", overlong_id.as_str()),
+    ] {
+        assert!(
+            plan_market_url(&scope.0, method, path).is_err(),
+            "unsafe or undocumented route accepted: {method} {path}"
+        );
+    }
+}
+
+#[test]
+fn plan_market_error_formatting_covers_all_contract_prefixes() {
+    assert_eq!(
+        format_plan_market_error(
+            400,
+            &json!({"error":"content_rejected","field":"title","message":"标题含广告词"})
+        ),
+        "content_rejected:title:标题含广告词"
+    );
+    assert_eq!(
+        format_plan_market_error(
+            503,
+            &json!({"error":"feature_disabled","message":"方案发布暂未开放"})
+        ),
+        "feature_disabled:方案发布暂未开放"
+    );
+    assert_eq!(
+        format_plan_market_error(
+            429,
+            &json!({"error":"rate_limited","message":"今日发布次数已达上限"})
+        ),
+        "rate_limited:今日发布次数已达上限"
+    );
+    assert_eq!(
+        format_plan_market_error(
+            409,
+            &json!({"error":"duplicate","message":"你已经举报过该方案"})
+        ),
+        "duplicate:你已经举报过该方案"
+    );
+    assert_eq!(
+        format_plan_market_error(
+            403,
+            &json!({"error":"forbidden","message":"管理员下架的方案无法编辑"})
+        ),
+        "forbidden:管理员下架的方案无法编辑"
+    );
+    assert_eq!(
+        format_plan_market_error(404, &json!({"error":"not_found","message":"方案不存在"})),
+        "not_found:方案不存在"
+    );
+    assert_eq!(
+        format_plan_market_error(
+            400,
+            &json!({"error":"validation_failed","message":"方案名称需为 1-200 字"})
+        ),
+        "validation_failed:方案名称需为 1-200 字"
+    );
+    assert_eq!(
+        format_plan_market_error(401, &json!({"error":"unauthorized","message":"会话已失效"})),
+        "unauthorized:会话已失效"
+    );
+    assert_eq!(
+        format_plan_market_error(500, &json!({"message":"服务内部错误"})),
+        "服务内部错误"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn plan_market_request_enforces_feature_gates_locally() {
+    let scope = TestScope::new("http://127.0.0.1:1");
+    let err = plan_market_request_inner(
+        &scope.0,
+        "GET".into(),
+        "/api/market/plans".into(),
+        None,
+        PlanMarketAuthMode::Optional,
+        false,
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "feature_disabled:方案广场暂未开放");
+
+    for (method, path) in [
+        ("POST", "/api/market/plans"),
+        ("POST", "/api/market/plans/check-icc"),
+        ("POST", "/api/market/plans/upload-token"),
+        ("PATCH", "/api/market/plans/plan-1"),
+        ("DELETE", "/api/market/plans/plan-1"),
+    ] {
+        assert!(plan_market_route_requires_publish(method, path));
+        let err = plan_market_request_inner(
+            &scope.0,
+            method.into(),
+            path.into(),
+            None,
+            PlanMarketAuthMode::Required,
+            true,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err, "feature_disabled:方案发布暂未开放",
+            "expected publish gate on {method} {path}"
+        );
+    }
+
+    assert!(!plan_market_route_requires_publish(
+        "DELETE",
+        "/api/market/plans/plan-1/like"
+    ));
+    assert!(!plan_market_route_requires_publish(
+        "DELETE",
+        "/api/market/plans/plan-1/favorite"
+    ));
+    assert!(!plan_market_route_requires_publish(
+        "GET",
+        "/api/market/plans/mine"
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn plan_market_optional_get_retries_anonymously_on_401_and_none_omits_bearer() {
+    let (base, server) = mock_server_per_request(vec![
+        (true, 401, json!({"error":"unauthorized","message":"expired"})),
+        (false, 200, json!({"items":[{"id":"p1"}],"total":1})),
+        (false, 200, json!({"groups":[]})),
+    ]);
+    let scope = TestScope::new(&base);
+    save_stored(&scope.0, &stored(&scope.0, "account-a")).unwrap();
+
+    // Optional GET with stale token degrades gracefully to anonymous retry without failing browsing.
+    let list = plan_market_request_inner(
+        &scope.0,
+        "GET".into(),
+        "/api/market/plans?sort=featured".into(),
+        None,
+        PlanMarketAuthMode::Optional,
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(list["total"], 1);
+
+    // Explicit auth_mode=none omits Bearer even when signed in.
+    let cats = plan_market_request_inner(
+        &scope.0,
+        "GET".into(),
+        "/api/market/plans/categories".into(),
+        None,
+        PlanMarketAuthMode::None,
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cats["groups"], json!([]));
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[0].0,
+        "GET /api/market/plans?sort=featured HTTP/1.1"
+    );
+    assert_eq!(
+        requests[1].0,
+        "GET /api/market/plans?sort=featured HTTP/1.1"
+    );
+    assert_eq!(requests[2].0, "GET /api/market/plans/categories HTTP/1.1");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn plan_market_required_mode_never_binds_contributor_and_invalidates_on_401() {
+    let scope_unauth = TestScope::new("http://127.0.0.1:1");
+    let unauth_err = plan_market_request_inner(
+        &scope_unauth.0,
+        "POST".into(),
+        "/api/market/plans/p1/like".into(),
+        None,
+        PlanMarketAuthMode::Required,
+        true,
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(unauth_err, "unauthorized:请先登录");
+
+    let (base, server) = mock_server_per_request(vec![
+        (true, 201, json!({"item":{"id":"plan-new"}})),
+        (
+            true,
+            400,
+            json!({"error":"content_rejected","field":"title","message":"标题包含违规词"}),
+        ),
+        (true, 401, json!({"error":"unauthorized","message":"账号已封禁"})),
+    ]);
+    let scope = TestScope::new(&base);
+    let staging = scope.staging();
+    save_stored(&scope.0, &stored(&scope.0, "account-a")).unwrap();
+    save_stored(&staging, &stored(&staging, "account-b")).unwrap();
+
+    // 1. Publish succeeds with Bearer and does NOT inject contributorId or call bind-contributor.
+    let created = plan_market_request_inner(
+        &scope.0,
+        "POST".into(),
+        "/api/market/plans".into(),
+        Some(json!({"title":"CS2 方案","categoryKey":"cs2"})),
+        PlanMarketAuthMode::Required,
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(created["item"]["id"], "plan-new");
+
+    // 2. Content rejected preserves structured field prefix and does NOT clear session.
+    let mod_err = plan_market_request_inner(
+        &scope.0,
+        "PATCH".into(),
+        "/api/market/plans/plan-new".into(),
+        Some(json!({"title":"广告词"})),
+        PlanMarketAuthMode::Required,
+        true,
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(mod_err, "content_rejected:title:标题包含违规词");
+    assert!(load_stored(&scope.0).unwrap().is_some());
+
+    // 3. 401 clears only the captured environment's stored session.
+    let auth_err = plan_market_request_inner(
+        &scope.0,
+        "DELETE".into(),
+        "/api/market/plans/plan-new".into(),
+        None,
+        PlanMarketAuthMode::Required,
+        true,
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(auth_err, "unauthorized:账号已封禁");
+    assert!(load_stored(&scope.0).unwrap().is_none());
+    assert!(load_stored(&staging).unwrap().is_some());
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].0, "POST /api/market/plans HTTP/1.1");
+    assert!(requests[0].1.get("contributorId").is_none());
+    assert_eq!(requests[1].0, "PATCH /api/market/plans/plan-new HTTP/1.1");
+    assert_eq!(requests[2].0, "DELETE /api/market/plans/plan-new HTTP/1.1");
+}
