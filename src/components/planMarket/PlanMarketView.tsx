@@ -43,6 +43,8 @@ export interface LocalPlanConfig {
 
 export interface PlanMarketViewProps {
   publishEnabled: boolean;
+  /** 远端功能开关已完成同步；在缓存首屏短暂窗口期暂停发起 Rust 门控请求避免误报 feature_disabled。 */
+  flagsReady?: boolean;
   session: AuthSession | null;
   apiEnv: ApiEnv;
   configs: LocalPlanConfig[];
@@ -64,6 +66,7 @@ const PERSONAL_PAGE_SIZE = 50;
 
 export default function PlanMarketView({
   publishEnabled,
+  flagsReady = true,
   session,
   apiEnv,
   configs,
@@ -156,8 +159,9 @@ export default function PlanMarketView({
   }, []);
 
   useEffect(() => {
+    if (!flagsReady) return;
     void loadCategories();
-  }, [loadCategories, apiEnv]);
+  }, [loadCategories, apiEnv, flagsReady]);
 
   // 分类更新后若当前选中的大类/子类已停用或被删，自动重置
   useEffect(() => {
@@ -259,12 +263,18 @@ export default function PlanMarketView({
     ],
   );
 
-  // 筛选条件、Tab、登录态/昵称或环境变化时自动重拉
+  // 筛选条件、Tab、登录态/昵称或环境变化时自动重拉；首屏缓存态等待远端开关就绪后再发请求
   useEffect(() => {
+    if (!flagsReady) {
+      setLoading(true);
+      setError(null);
+      return;
+    }
     void fetchList({ append: false, offset: 0 });
   }, [
     fetchList,
     apiEnv,
+    flagsReady,
     session?.account.id,
     session?.apiEnv,
     session?.account.displayName,

@@ -247,3 +247,10 @@ React 在监听 auth://session 之后执行一次共享恢复；StrictMode 重�
 - 首次升级后旧测试账号需要重新注册，新账号从 `"1"` 开始。已经是 bigint 的数据库后续启动不再清理或重置序列；并发启动通过事务级 advisory lock 串行化，迁移失败会完整回滚。
 - 预发和线上是独立数据库。2026-11-11 已按用户授权部署预发 `b6b2e2e`（CI run 43024858715），清理预发 2 个旧测试账号及登录记录；数据库主键与相关外键均为 bigint，序列尚未调用，下一次注册从 ID 1 开始。ICC、投稿、contributor 和后台管理员保留。线上数据库与服务镜像未变化。
 - 用户列表按注册时间倒序、数字 ID 倒序分页；ID 搜索使用十进制文本的字面量子串，不改变昵称、邮箱搜索及权限。
+
+## 方案广场认证代理命令（2026-12-06）
+
+- 新增 `plan_market_request({ method, path, body?, authMode? }) -> Result<Value, String>`（`src-tauri/src/auth.rs`）：与旧 `auth_market_request` 完全解耦（不触发 `bind_identity`，不注入 `contributorId`），仅放行 `/api/market/plans*` 路径白名单与 `GET`/`POST`/`PATCH`/`DELETE`，并在 Rust 侧同步执行 `plan_market` / `plan_market_publish` 原生门控。
+- `authMode` 支持 `"none"`、`"optional"`（默认；有有效会话时附加 Bearer 获取 `likedByMe`/`favoritedByMe`，`GET` 返回 401 时自动降级匿名重试一次不阻断公开浏览）、`"required"`（强制登录，401 清理当前环境凭据并发 `auth://session` 失效事件）。
+- 结构化错误前缀：`content_rejected:<field>:<msg>`、`feature_disabled:<msg>`、`rate_limited:<msg>`、`duplicate:<msg>`、`forbidden:<msg>`、`not_found:<msg>`、`validation_failed:<msg>`、`unauthorized:<msg>`。完整契约见 [plan-market.md](./plan-market.md)。
+- 管理员封禁用户（`POST /api/internal/icc/users/{id}/ban`）现联动将该账号在架的方案广场条目全部置为 `REMOVED_BY_ADMIN`（原因「账号已封禁」），响应新增 `removedPlans` 计数。

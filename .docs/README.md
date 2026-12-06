@@ -1,5 +1,18 @@
 # Agent 内部文档
 
+### 开发中 — 2026-12-06 · 方案广场（Plan Market）全栈实现（`feature/plan-market`）
+
+将历史隐藏的纯 ICC 市场正式升级为「方案广场（Plan Market）」：统一以完整配色方案（色彩参数 + 可选分辨率 + 可选 1 个 ICC）为单位，采用「浏览导入免登录、发布互动强登录、先发后审 + 仅内置场景本地渲染 + 后台两级动态分类管控 + 封禁联动下架 + 独立父子开关 `plan_market` / `plan_market_publish` 前后端与服务端 503 硬门控」架构，并行互补既有「方案分享」且保持 `POST /api/market/submissions/token` 零回归、R2 永不物理删除。
+
+| 类型 | 端 | 说明 | 涉及文件 | 文档 |
+|------|----|------|---------|------|
+| 新功能 | Go market + 主 API | 新增 `internal/planmarket` 5 张幂等表与两级默认分类 seed（`account_id bigint` 联表实时作者昵称）、17 个公开/用户端点与 11 个管理端点、每账号日限 5 / 在架 30 / IP 30 配额、独立上传令牌、敏感词全字段拦截、管理员下架锁、封禁账号联动下架，以及 `plan_market` / `plan_market_publish` 503 硬门控 | API `internal/planmarket/*`, `internal/api/plan_market*.go`, `internal/api/market_features*.go`, `internal/api/market.go`, `internal/api/admin_users.go`, `internal/features/repo*.go`, `cmd/market/main.go` | [plan-market.md](./api/plan-market.md), [feature-flags.md](./api/feature-flags.md) |
+| 新功能 | 管理后台 Admin | 将 `/icc` 路由改造为「方案广场」，实现「方案管理（含官方直发与精选置顶）/ 举报处理（待审角标与一键下架）/ 两级分类管理（大类停用级联提示与删除保护）」三页签，清理旧纯 ICC 审核/上传组件并修正下架不删 R2 文案 | Admin `config/routes.ts`, `src/services/planMarket*.ts`, `src/pages/icc/index*.tsx`, `src/pages/icc/components/{PlanListTab,OfficialPublishModal,ReportReviewTab,CategoryManageTab}.tsx`, `src/global.less` | [plan-market.md](./api/plan-market.md) |
+| 新功能 | 客户端 Rust | 新增严格 fail-closed 的 `PlanMarketGate`、解耦旧 `auth_market_request` 的 `plan_market_request` 鉴权代理（白名单 + `none/optional/required` + 8 类结构化错误前缀）、`import_market_plan_icc`（落盘去重并触发云同步通知）与 `fetch_market_plan_icc_base64`（内存模拟不落盘）；移除废弃 `import_market_icc` | `src-tauri/src/{features.rs,auth.rs,auth_tests.rs,icc.rs,lib.rs}` | [plan-market.md](./api/plan-market.md), [icc.md](./api/icc.md), [client-auth.md](./api/client-auth.md) |
+| 新功能 | 客户端前端 | 顶栏接入「调色 / 方案广场」一级切换（`hidden` 保活调色未保存滑块状态 + 首屏 `flagsReady` 防缓存开关竞态）；实现两级动态分类条、与 Rust 同公式的纯参数 Canvas 缩略图 + LRU 缓存、发现/我的收藏/我的发布视图、详情对比预览与「仅导入 / 导入并立即应用」、举报、一键带出发布与仅文案编辑弹窗；抽离公共上传/导入工具并清理旧 `MarketImportModal`/`SubmitIccModal`/`market.ts` 死代码 | `src/App.tsx`, `src/lib/{planMarket*,planPreviewCanvas*,planImport*,gatewayUpload.ts,featureFlags.ts,submissions.ts,icon-map.ts}`, `src/components/planMarket/*`, `src/components/{SharePlanModal,ImportShareModal}.tsx` | [plan-market.md](./api/plan-market.md) |
+
+验证：API `go vet ./...`、`go test ./... -count=1`（全 13 包通过，PG 集成测试编译通过且在无 `FILTER_AUTH_TEST_DSN` 时安全跳过）与 `go build ./cmd/server ./cmd/market` 零警告通过；Admin `biome lint`（58 文件零问题）、`tsc --noEmit`、`vitest`（`--no-experimental-webstorage` 下 9/9 文件 41/41 通过）与 `npm run build` 通过；客户端 Rust `cargo check --all-targets --locked` 零警告、`cargo test --lib --locked -- --test-threads=1`（218 通过、2 忽略）、前端 `tsc --noEmit`、`node --test src/lib/*.test.mjs`（143/143 通过）与 `npm run build` 全部通过。尚未推送远端或部署预发/线上，正式发布前需在预发环境连真实 PostgreSQL 跑完 `internal/planmarket` 集成测试与端到端手测。
+
 ### v0.7.1 — 2026-12-05 · 安装包体积瘦身（13.99 MiB → 4.28 MiB）
 
 消除静态资源冗余与双份打包、将客户端内置头像缩放到适配尺寸并开启 Rust Release 编译体积优化，在功能与视觉清晰度无损的前提下将 NSIS 安装包从 `13.99 MiB`（`14.67 MB`）压减至 `4.28 MiB`（`4.48 MB`，降幅 `69.4%`）。

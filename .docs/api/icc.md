@@ -69,3 +69,9 @@ v3 用户确认方案应用与单向闪动已恢复正常。13 次方案点击�
 - `get_icc_profiles()` 返回项新增 `is_protected: bool` 字段，标记 Windows 系统内置默认配置（`sRGB Color Space Profile.icm`、`sRGB IEC61966-2.1.icc`、`RSWOP.icm`）。
 - `delete_icc_profile({ profileName: string })`：严格校验单一合法文件名与 `.icc`/`.icm` 扩展名，禁止删除系统内置保护文件、目录或符号链接；按 `store -> icc` 锁序串行删除系统目录中的目标文件，并自动清除引用该 ICC 的本地方案（含 `__default__`）中的 `icc_profile` 字段，返回 `{ deleted_name, detached_presets }` 并触发自动云同步通知。
 - 前端 `ProfileList` 为非系统、非当前激活的 ICC 卡片提供悬停删除按钮及确认弹窗，若存在本地方案引用该 ICC 则在弹窗内明确列出受影响方案名称，删除后自动刷新 ICC 与方案列表。
+
+## 方案广场 ICC 命令（2026-12-06）
+
+- 新增 `import_market_plan_icc({ planId: string, fileName: string }) -> Result<String, String>`：检查 `plan_market` 原生门控并校验 `planId`（1–64 位 ASCII 字母数字/`-`/`_`），从 `{market_api_base}/api/market/plans/{planId}/icc` 下载（≤2 MB，流式上限保护）、校验 `acsp` 魔数与声明长度，经 `install_icc_bytes` 落盘系统色彩目录（同内容去重、同名自动加序号并触发 `cloud_sync::notify_local_change()`），返回最终文件名。
+- 新增 `fetch_market_plan_icc_base64({ planId: string }) -> Result<String, String>`：同源校验并下载方案 ICC 字节，返回标准 Base64 供详情页 `render_builtin_icc_preview` 模拟效果，不写入磁盘。
+- 移除废弃命令 `import_market_icc`（旧纯 ICC 市场已由方案广场替代）；既有 `import_shared_icc` 保持不变。详见 [plan-market.md](./plan-market.md)。

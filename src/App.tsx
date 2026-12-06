@@ -1715,6 +1715,7 @@ function App() {
       {activeView === "market" && planMarketEnabled ? (
         <PlanMarketView
           publishEnabled={planMarketPublishEnabled}
+          flagsReady={featureFlags.state.source === "remote"}
           session={session}
           apiEnv={featureFlags.runtimeEnv?.apiEnv ?? serverEnv().apiEnv}
           configs={configs}

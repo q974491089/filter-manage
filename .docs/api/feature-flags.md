@@ -8,6 +8,13 @@
 
 ## 数据模型（PostgreSQL `feature_flags`）
 
+### 方案广场开关（2026-12-06，`feature/plan-market`）
+
+新增顶层父开关 `plan_market`（方案广场浏览/导入/互动与顶栏「调色 / 方案广场」视图切换）和其子开关 `plan_market_publish`（用户发布/编辑/删除与广场独立上传令牌），服务端 `defaultFlags` seed 均为 `false`。
+- **双层硬门控**：客户端（`src-tauri/src/features.rs` 的 `PlanMarketGate` + `src/lib/featureFlags.ts`）在开发与正式构建均采用严格 fail-closed 语义；服务端 Go `cmd/market`（`internal/api/market_features.go`）在开关关闭时对对应 `/api/market/plans*` 路由返回 `503 feature_disabled`。
+- **两步灰度**：可先开 `plan_market = true` 仅开放官方精选浏览与导入，待种子内容到位后再开 `plan_market_publish = true` 开放社区用户发布。
+- **废弃旧开关**：旧纯 ICC 市场开关 `icc_market`、`icc_market_upload`、`icc_market_review` 已从服务端默认 seed 与客户端常量中移除（老部署环境由运营在后台仪表盘删除）。详情契约见 [plan-market.md](./plan-market.md)。
+
 ### 登录与云备份入口（2026-11-20，开发分支）
 
 新增顶层 `client_login` 和其子项 `cloud_sync`，服务端 seed 均为 false，重复启动不覆盖已配置值。正式客户端只有对应开关显式 true 才展示；`cloud_sync` 还要求登录入口开启。开发构建提供本地测试入口，仍需真实认证才能访问同步 API。该例外不影响已有 NVIDIA 驱动实验的严格授权门控。
@@ -99,10 +106,14 @@ seed 至独立数据库；复用现有 GET /api/feature-flags 和 CORS，无新�
 
 | key | 父级 | 作用点 |
 |-----|------|--------|
-| `icc_market` | — | 客户端「新增 ICC → 从 ICC 市场导入」菜单项；关闭后子项全部级联失效 |
-| `icc_market_upload` | `icc_market` | 客户端市场弹窗的「我要提供」按钮与「我的提交」页签 |
-| `icc_market_review` | `icc_market` | 管理端 ICC 市场页的「提交审核」页签 |
 | `plan_share` | — | 客户端「分享」按钮、「导入分享链接」入口、剪贴板/协议链接的自动导入 |
+| `nvidia_color_backend` | — | 客户端 NVIDIA 专用调色实验入口与后端执行资格 |
+| `client_login` | — | 客户端账号登录与个人中心入口；服务端 `503` 硬门控 |
+| `cloud_sync` | `client_login` | 「设置 → 云同步」备份/自动同步/恢复入口；服务端 `503` 硬门控 |
+| `plan_market` | — | 客户端顶栏「调色 / 方案广场」一级切换、广场浏览/导入/点赞/收藏/举报；服务端 `503` 硬门控（默认 `false`） |
+| `plan_market_publish` | `plan_market` | 方案广场「发布方案」、编辑、删除与独立上传令牌；服务端 `503` 硬门控（默认 `false`） |
+
+> 历史开关 `icc_market`、`icc_market_upload`、`icc_market_review` 已随纯 ICC 市场下线而废弃，不再写入默认 seed。
 
 ## 新增受控入口的操作清单
 
