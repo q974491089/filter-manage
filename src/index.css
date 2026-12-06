@@ -285,7 +285,8 @@ input[type="range"]::-moz-range-thumb {
   color-scheme: dark;
 }
 
-.dark select option {
+.dark select option,
+.dark select optgroup {
   background-color: rgb(var(--color-surface-container-low));
   color: rgb(var(--color-on-surface));
 }
@@ -295,7 +296,8 @@ select {
   color-scheme: light;
 }
 
-select option {
+select option,
+select optgroup {
   background-color: rgb(var(--color-surface-container-low));
   color: rgb(var(--color-on-surface));
 }

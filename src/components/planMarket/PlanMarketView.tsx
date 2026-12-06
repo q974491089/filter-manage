@@ -22,8 +22,10 @@ import { Icon } from "../Icon";
 import SegmentedTabs from "../SegmentedTabs";
 import Select from "../Select";
 import CategoryFilterBar from "./CategoryFilterBar";
+import EditPlanModal from "./EditPlanModal";
 import PlanCard from "./PlanCard";
 import PlanDetailModal from "./PlanDetailModal";
+import PublishPlanModal from "./PublishPlanModal";
 
 export interface LocalPlanConfig {
   name: string;
@@ -64,6 +66,10 @@ export default function PlanMarketView({
   publishEnabled,
   session,
   apiEnv,
+  configs,
+  currentColor,
+  currentResolution,
+  activeProfile,
   selectedDeviceId,
   onOpenLogin,
   onPlanImported,
@@ -107,12 +113,34 @@ export default function PlanMarketView({
     !deleteBusy,
   );
 
-  // 登出后若停留在需登录的个人页签，自动退回发现页
+  // 登出后若停留在需登录的个人页签，自动退回发现页并收起发布/编辑/删除弹窗
   useEffect(() => {
-    if (!session && (activeTab === "favorites" || activeTab === "mine")) {
-      setActiveTab("discover");
+    if (!session) {
+      if (activeTab === "favorites" || activeTab === "mine") {
+        setActiveTab("discover");
+      }
+      setPublishOpen(false);
+      setEditingPlan(null);
+      setDeletingPlan(null);
     }
   }, [session, activeTab]);
+
+  // 发布开关关闭时收起发布/编辑/删除弹窗
+  useEffect(() => {
+    if (!publishEnabled) {
+      setPublishOpen(false);
+      setEditingPlan(null);
+      setDeletingPlan(null);
+    }
+  }, [publishEnabled]);
+
+  // 环境切换时关闭所有跨环境方案弹窗
+  useEffect(() => {
+    setSelectedPlan(null);
+    setPublishOpen(false);
+    setEditingPlan(null);
+    setDeletingPlan(null);
+  }, [apiEnv]);
 
   // 加载两级动态分类（环境切换时重拉）
   const loadCategories = useCallback(async () => {
@@ -364,9 +392,14 @@ export default function PlanMarketView({
     [activeTab],
   );
 
-  // 预留给 Task 15 弹窗的状态占位，防止 tsc 报未用变量
-  void publishOpen;
-  void editingPlan;
+  const handlePlanPublished = useCallback(() => {
+    setPublishOpen(false);
+    if (activeTab === "mine") {
+      void fetchList({ append: false, offset: 0 });
+    } else {
+      setActiveTab("mine");
+    }
+  }, [activeTab, fetchList]);
 
   const hasActiveFilter =
     Boolean(appliedQuery) ||
@@ -703,6 +736,31 @@ export default function PlanMarketView({
         onUnfavorited={handlePlanUnfavorited}
         onPlanImported={onPlanImported}
         onApplyImportedConfig={onApplyImportedConfig}
+        showToast={showToast}
+      />
+
+      {/* 发布方案弹窗 */}
+      <PublishPlanModal
+        open={publishEnabled && publishOpen}
+        categories={categories}
+        configs={configs}
+        currentColor={currentColor}
+        currentResolution={currentResolution}
+        activeProfile={activeProfile}
+        session={session}
+        onClose={() => setPublishOpen(false)}
+        onUnauthorized={onOpenLogin}
+        onPublished={handlePlanPublished}
+        showToast={showToast}
+      />
+
+      {/* 编辑文案元信息弹窗 */}
+      <EditPlanModal
+        plan={publishEnabled ? editingPlan : null}
+        categories={categories}
+        onClose={() => setEditingPlan(null)}
+        onUnauthorized={onOpenLogin}
+        onUpdated={handlePlanUpdated}
         showToast={showToast}
       />
 
