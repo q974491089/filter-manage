@@ -126,6 +126,17 @@ pub(crate) fn apply_default_config_from(source: &str) -> Result<(), String> {
     if let Some(cfg) = config::load_default_config()? {
         apply_color_config_locked_with_source(source, &cfg).map(|_| ())
     } else {
+        // 无默认方案时先还原本应用此前改过的分辨率（如进程监听切走的 4:3），
+        // 避免模式切换反过来重置后续恢复的 ICC/Gamma 曲线。
+        match icc::apply_preset_resolution_state(None, None) {
+            Ok(icc::PresetResolutionResult::Applied | icc::PresetResolutionResult::Restored) => {
+                std::thread::sleep(icc::RESOLUTION_SETTLE_DELAY);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("[apply] resolution restore on default failed: {e}");
+            }
+        }
         let device = nvidia::resolve_display_id(None);
         let result = if crate::color_backend::active_backend(&device) == crate::color_backend::Backend::Nvidia {
             crate::color_backend::restore_default_locked(&device)
@@ -135,10 +146,6 @@ pub(crate) fn apply_default_config_from(source: &str) -> Result<(), String> {
                 nvidia::apply_gamma_ramp_locked(&device)
             })
         };
-        // 无默认方案时也要还原本应用此前改过的分辨率（如进程监听切走的 4:3）
-        if let Err(e) = icc::apply_preset_resolution_state(None, None) {
-            eprintln!("[apply] resolution restore on default failed: {e}");
-        }
         result
     }
 }
@@ -258,6 +265,10 @@ fn apply_color_config_locked_with_source(
                 "[apply] resolution skipped (unsupported): target={target_desc} requested={requested} current={current_desc} reason={reason}"
             );
         }
+        Ok(icc::PresetResolutionResult::Applied | icc::PresetResolutionResult::Restored) => {
+            // 模式切换后留出驱动/链路/DWM 稳定窗口，避免 0ms 紧跟触发 WCS/LUT/ADLX 写入
+            std::thread::sleep(icc::RESOLUTION_SETTLE_DELAY);
+        }
         Ok(_) => {}
         Err(e) => {
             crate::debug_recorder::log(
@@ -272,6 +283,21 @@ fn apply_color_config_locked_with_source(
     for warning in crate::color_backend::apply_config_locked(&did, cfg)? {
         crate::debug_recorder::log("config", format!("方案 '{}' 部分成功：{warning}", cfg.name));
         eprintln!("[apply] {warning}");
+    }
+
+    // 启动/托盘/快捷键在标准后端更新 WCS 关联后，Windows 校准加载器可能延迟重写 LUT；
+    // 复用手动方案的 250ms/750ms 有界补写（进程监听自带 120s 恢复调度，避免重复）。
+    if source != "process-watcher"
+        && crate::color_backend::active_backend(&did) == crate::color_backend::Backend::Standard
+    {
+        if let Some(expected) = nvidia::final_ramp_for_display(&did) {
+            crate::color_backend::schedule_preset_settle(
+                &did,
+                &cfg.name,
+                crate::process_watcher::apply_generation(),
+                expected,
+            );
+        }
     }
 
     Ok(did)

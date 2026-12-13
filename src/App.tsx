@@ -15,6 +15,11 @@ import AboutModal from "./components/AboutModal";
 import DebugModeModal from "./components/DebugModeModal";
 import SettingsModal, { type SettingsTab } from "./components/SettingsModal";
 import ClosePromptModal from "./components/ClosePromptModal";
+import ResolutionConfirmModal, {
+  formatDisplayMode,
+  type PendingResolutionConfirmation,
+  type ResolutionConfirmationEvent,
+} from "./components/ResolutionConfirmModal";
 import AnnouncementBell from "./components/AnnouncementBell";
 import AnnouncementModal from "./components/AnnouncementModal";
 import SharePlanModal from "./components/SharePlanModal";
@@ -24,7 +29,7 @@ import AuthModal from "./components/AuthModal";
 import AccountMenu from "./components/AccountMenu";
 import MyInfoModal from "./components/MyInfoModal";
 import CloudSyncNotice from "./components/CloudSyncNotice";
-import SegmentedTabs from "./components/SegmentedTabs";
+import HeaderNavTabs from "./components/HeaderNavTabs";
 import PlanMarketView from "./components/planMarket/PlanMarketView";
 import { Icon } from "./components/Icon";
 import { useUpdater } from "./hooks/useUpdater";
@@ -137,6 +142,9 @@ function App() {
   const [capturingIccPreview, setCapturingIccPreview] = useState(false);
   const [showClosePrompt, setShowClosePrompt] = useState(false);
   const [closePromptInitialTray, setClosePromptInitialTray] = useState<boolean | null>(null);
+  const [resolutionConfirm, setResolutionConfirm] =
+    useState<PendingResolutionConfirmation | null>(null);
+  const [resolutionConfirmBusy, setResolutionConfirmBusy] = useState(false);
   // 调试模式：左上角图标 15 秒内连点 10 次触发（彩蛋入口），授权后记录操作与系统响应
   const [showDebugModal, setShowDebugModal] = useState(false);
   const [debugActive, setDebugActive] = useState(false);
@@ -165,10 +173,18 @@ function App() {
   const planMarketEnabled = featureFlags.isEnabled(FEATURE_PLAN_MARKET);
   const planMarketPublishEnabled = planMarketEnabled && featureFlags.isEnabled(FEATURE_PLAN_MARKET_PUBLISH);
   const [activeView, setActiveView] = useState<"tuner" | "market">("tuner");
+  /** 方案广场懒挂载保活：首次点进后常驻，切回调色仅隐藏不卸载，避免重复刷接口 */
+  const [marketEverOpened, setMarketEverOpened] = useState(false);
   useEffect(() => {
-    if (!planMarketEnabled) setActiveView("tuner");
-  }, [planMarketEnabled]);
+    if (!planMarketEnabled) {
+      setActiveView("tuner");
+      setMarketEverOpened(false);
+    } else if (activeView === "market") {
+      setMarketEverOpened(true);
+    }
+  }, [planMarketEnabled, activeView]);
   const [showAuthModal, setShowAuthModal] = useState(false);
+  const openAuthModal = useCallback(() => setShowAuthModal(true), []);
   const [showMyInfoModal, setShowMyInfoModal] = useState(false);
   const reauthentication = useRef(createAccountReauthenticationGuard());
   const [myInfoAfterLogin, setMyInfoAfterLogin] = useState<AccountFormScope | null>(null);
@@ -451,11 +467,16 @@ function App() {
   // 更新滑动指示器位置
   useEffect(() => {
     if (activeView !== "tuner") return;
-    const idx = monitors.findIndex((m) => m.device_id === selectedDeviceId);
-    const btn = monitorRefs.current[idx];
-    if (btn) {
-      setIndicator({ left: btn.offsetLeft, width: btn.offsetWidth });
-    }
+    const sync = () => {
+      const idx = monitors.findIndex((m) => m.device_id === selectedDeviceId);
+      const btn = monitorRefs.current[idx];
+      if (btn) {
+        setIndicator({ left: btn.offsetLeft, width: btn.offsetWidth });
+      }
+    };
+    sync();
+    window.addEventListener("resize", sync);
+    return () => window.removeEventListener("resize", sync);
   }, [selectedDeviceId, monitors, monitorNameRev, editingMonitorKey, activeView]);
 
   useEffect(() => {
@@ -976,6 +997,9 @@ function App() {
   // 用 ref 持最新处理器，监听器只注册一次、不随状态重建
   const selectedDeviceRef = useRef(selectedDeviceId);
   selectedDeviceRef.current = selectedDeviceId;
+  const selectedMonitorPnpRef = useRef<string | undefined>();
+  selectedMonitorPnpRef.current =
+    monitors.find((m) => m.device_id === selectedDeviceId)?.pnp_id || undefined;
   const monitorChangeRef = useRef(handleMonitorChange);
   monitorChangeRef.current = handleMonitorChange;
   useEffect(() => {
@@ -983,7 +1007,18 @@ function App() {
       const list = event.payload;
       setMonitors(list);
       setResRefreshKey((k) => k + 1);
-      const stillThere = list.some((m) => m.device_id === selectedDeviceRef.current);
+      const trackedPnp = selectedMonitorPnpRef.current;
+      const matchedByPnp = trackedPnp
+        ? list.find((m) => m.pnp_id === trackedPnp)
+        : undefined;
+      if (matchedByPnp) {
+        if (matchedByPnp.device_id !== selectedDeviceRef.current) {
+          monitorChangeRef.current(matchedByPnp.device_id);
+        }
+        return;
+      }
+      const stillThere =
+        !trackedPnp && list.some((m) => m.device_id === selectedDeviceRef.current);
       if (!stillThere) {
         const fallback = list.find((m) => m.is_primary) || list[0];
         if (fallback) {
@@ -997,6 +1032,100 @@ function App() {
       unlisten.then((fn) => fn());
     };
   }, []);
+
+  // 分辨率两段式确认与 15 秒自动回滚同步：挂载先补查询防事件竞态，再订阅状态变更事件
+  const resolutionToastRef = useRef(showToast);
+  resolutionToastRef.current = showToast;
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void invoke<PendingResolutionConfirmation | null>("get_pending_resolution_confirmation")
+      .then((pending) => {
+        if (active && pending) setResolutionConfirm(pending);
+      })
+      .catch(() => {});
+    void listen<ResolutionConfirmationEvent>("resolution-confirmation-changed", (event) => {
+      if (!active) return;
+      const payload = event.payload;
+      switch (payload.status) {
+        case "pending":
+          setResolutionConfirm(payload.confirmation);
+          setResRefreshKey((k) => k + 1);
+          break;
+        case "confirmed":
+          setResolutionConfirm((cur) => (cur?.token === payload.token ? null : cur));
+          setResRefreshKey((k) => k + 1);
+          resolutionToastRef.current(
+            "success",
+            `已保留显示设置 ${formatDisplayMode(payload.target)}`,
+          );
+          break;
+        case "reverted_manual":
+          setResolutionConfirm((cur) => (cur?.token === payload.token ? null : cur));
+          setResRefreshKey((k) => k + 1);
+          resolutionToastRef.current(
+            "success",
+            `已还原为原显示设置 ${formatDisplayMode(payload.previous)}`,
+          );
+          break;
+        case "reverted_timeout":
+          setResolutionConfirm((cur) => (cur?.token === payload.token ? null : cur));
+          setResRefreshKey((k) => k + 1);
+          resolutionToastRef.current(
+            "error",
+            `未在倒计时内确认，已自动还原为 ${formatDisplayMode(payload.previous)}`,
+          );
+          break;
+        case "cleared":
+          setResolutionConfirm(null);
+          setResRefreshKey((k) => k + 1);
+          break;
+      }
+    }).then((fn) => {
+      if (active) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const handleConfirmResolution = async (token: number) => {
+    if (resolutionConfirmBusy) return;
+    setResolutionConfirmBusy(true);
+    try {
+      const applied = await invoke<boolean>("confirm_resolution_change", { token });
+      if (!applied) {
+        const latest = await invoke<PendingResolutionConfirmation | null>(
+          "get_pending_resolution_confirmation",
+        ).catch(() => null);
+        setResolutionConfirm(latest);
+      }
+    } catch (err) {
+      showToast("error", `保存显示设置失败: ${err}`);
+    } finally {
+      setResolutionConfirmBusy(false);
+    }
+  };
+
+  const handleRevertResolution = async (token: number) => {
+    if (resolutionConfirmBusy) return;
+    setResolutionConfirmBusy(true);
+    try {
+      const reverted = await invoke<boolean>("revert_resolution_change", { token });
+      if (!reverted) {
+        const latest = await invoke<PendingResolutionConfirmation | null>(
+          "get_pending_resolution_confirmation",
+        ).catch(() => null);
+        setResolutionConfirm(latest);
+      }
+    } catch (err) {
+      showToast("error", `还原显示设置失败: ${err}`);
+    } finally {
+      setResolutionConfirmBusy(false);
+    }
+  };
 
   const buildColorFields = () => ({
     brightness,
@@ -1337,112 +1466,33 @@ function App() {
       {/* Header - Filter Manage style */}
       <header data-name="header" className="bg-surface-container-low border-b border-outline-variant/20 flex items-center px-lg h-16 w-full z-50 fixed top-0">
         {/* Logo & Title */}
-        <div className="flex items-center gap-md mr-lg shrink-0">
+        <div className={`flex items-center gap-3 shrink-0 ${planMarketEnabled ? "mr-md" : "mr-lg"}`}>
           <img
             src="/favicon.png"
             alt="icon"
             onClick={handleLogoClick}
             className="w-8 h-8 rounded-md cursor-default select-none"
           />
-          <div className="flex items-baseline gap-sm">
-            <h1 className="font-headline-md text-headline-md font-medium text-primary">Filter Manage</h1>
-            <button
-              data-name="version-button"
-              onClick={() => setShowAboutModal(true)}
-              className="font-label-sm text-label-sm text-on-surface-variant/60 hover:text-primary underline-offset-2 hover:underline transition-colors"
-            >
-              v{__APP_VERSION__}
-            </button>
-          </div>
+          <h1 className="text-[20px] leading-none font-semibold tracking-[-0.015em] text-primary select-none">
+            Filter Manage
+          </h1>
         </div>
 
-        {/* 主视图切换：仅在 plan_market 开启时显示 */}
+        {/* 主视图切换（方案 A：纯文字 + 贴底细滑条），仅在 plan_market 开启时显示 */}
         {planMarketEnabled && (
-          <SegmentedTabs
-            items={[
-              { id: "tuner", label: "调色" },
-              { id: "market", label: "方案广场" },
-            ]}
-            value={activeView}
-            onChange={setActiveView}
-            variant="surface"
-            size="md"
-            ariaLabel="主视图切换"
-            className="relative mr-md shrink-0"
-          />
-        )}
-
-        {/* 显示器切换 - Segmented Control with sliding indicator，
-            标签悬浮出现编辑图标，点击进入内联重命名（Enter/失焦保存，Esc 取消） */}
-        {activeView === "tuner" && monitors.length > 1 && (
-          <div data-name="monitor-tabs" className="relative flex items-center bg-surface-container-highest/60 rounded-lg p-[3px] h-8">
-            {monitors.map((monitor, idx) => {
-              const isSelected = selectedDeviceId === monitor.device_id;
-              const nameKey = monitor.pnp_id || monitor.device_id;
-              const isEditing = editingMonitorKey === nameKey;
-              return (
-                <div
-                  key={monitor.device_id}
-                  ref={(el) => { monitorRefs.current[idx] = el; }}
-                  className="relative z-10 min-w-0 max-w-[240px]"
-                >
-                  {isEditing ? (
-                    <input
-                      autoFocus
-                      data-name="monitor-rename-input"
-                      defaultValue={monitorNames[nameKey] || ""}
-                      placeholder={monitor.name}
-                      onClick={(e) => e.stopPropagation()}
-                      onBlur={(e) => {
-                        setMonitorName(nameKey, e.target.value);
-                        setEditingMonitorKey(null);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          setMonitorName(nameKey, e.currentTarget.value);
-                          setEditingMonitorKey(null);
-                        } else if (e.key === "Escape") {
-                          setEditingMonitorKey(null);
-                        }
-                      }}
-                      className="w-32 h-7 px-2 rounded-md bg-surface-container-high border border-primary/60 font-label-md text-label-md text-on-surface text-center outline-none"
-                    />
-                  ) : (
-                    <button
-                      disabled={colorActionBusy}
-                      onClick={() => handleMonitorChange(monitor.device_id)}
-                      title={getMonitorDisplayName(monitor)}
-                      className={`group relative w-full flex items-center justify-center px-md py-2 rounded-md font-label-md text-label-md transition-colors duration-200 whitespace-nowrap ${
-                        isSelected
-                          ? "text-on-surface"
-                          : "text-on-surface-variant hover:text-on-surface"
-                      }`}
-                    >
-                      <span className="truncate">{getMonitorDisplayName(monitor)}</span>
-                      {/* 编辑图标悬浮覆盖在标签右缘，不占布局宽度 */}
-                      <span
-                        role="button"
-                        data-name="monitor-rename-trigger"
-                        title="重命名显示器"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setEditingMonitorKey(nameKey);
-                        }}
-                        className="absolute right-0.5 top-1/2 -translate-y-1/2 w-5 h-5 rounded-full bg-surface-container shadow-sm flex items-center justify-center text-on-surface-variant opacity-0 group-hover:opacity-100 hover:!opacity-100 hover:!text-on-surface transition-opacity"
-                      >
-                        <Icon name="edit" className="text-[13px]" />
-                      </span>
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-            {/* Sliding indicator */}
-            <span
-              className="absolute inset-y-[3px] rounded-md bg-surface-container shadow-sm transition-all duration-300 ease-out"
-              style={{ left: `${indicator.left}px`, width: `${indicator.width}px` }}
+          <>
+            <div aria-hidden="true" className="w-px h-5 shrink-0 bg-outline-variant/25 mr-sm" />
+            <HeaderNavTabs
+              items={[
+                { id: "tuner", label: "调色" },
+                { id: "market", label: "方案广场" },
+              ]}
+              value={activeView}
+              onChange={setActiveView}
+              ariaLabel="主视图切换"
+              className="mr-md shrink-0"
             />
-          </div>
+          </>
         )}
 
         {/* Spacer */}
@@ -1607,9 +1657,101 @@ function App() {
       {/* Main Content — 三列等高，底部卡片底边对齐；切到方案广场时用 hidden 保活未保存滑块状态 */}
       <main
         data-name="main-content"
-        className={activeView === "tuner" ? "pt-16 h-screen overflow-hidden" : "hidden"}
+        className={activeView === "tuner" ? "pt-16 h-screen overflow-hidden flex flex-col" : "hidden"}
       >
-        <div className="grid grid-cols-12 h-full gap-md p-md items-stretch">
+        {/* 多显示器上下文条：仅 ≥2 台显示器时出现，单屏零占位；保持顶栏全局导航绝对清爽 */}
+        {monitors.length > 1 && (
+          <div
+            data-name="monitor-context-bar"
+            className="shrink-0 border-b border-outline-variant/15 bg-surface-container-low/45 px-md py-2 flex items-center justify-between gap-md"
+          >
+            <div className="flex items-center gap-sm min-w-0">
+              <span className="inline-flex items-center gap-1.5 shrink-0 text-[12px] font-medium text-on-surface-variant">
+                <Icon name="monitor" className="text-[15px] text-on-surface-variant/75" />
+                显示器
+              </span>
+              <div className="min-w-0 max-w-full overflow-x-auto custom-scrollbar">
+                <div
+                  data-name="monitor-tabs"
+                  className="relative inline-flex items-center bg-surface-container-highest/60 rounded-lg p-[3px] h-8"
+                >
+                  {monitors.map((monitor, idx) => {
+                    const isSelected = selectedDeviceId === monitor.device_id;
+                    const nameKey = monitor.pnp_id || monitor.device_id;
+                    const isEditing = editingMonitorKey === nameKey;
+                    return (
+                      <div
+                        key={monitor.device_id}
+                        ref={(el) => { monitorRefs.current[idx] = el; }}
+                        className="relative z-10 shrink-0 max-w-[240px]"
+                      >
+                        {isEditing ? (
+                          <input
+                            autoFocus
+                            data-name="monitor-rename-input"
+                            defaultValue={monitorNames[nameKey] || ""}
+                            placeholder={monitor.name}
+                            onClick={(e) => e.stopPropagation()}
+                            onBlur={(e) => {
+                              setMonitorName(nameKey, e.target.value);
+                              setEditingMonitorKey(null);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                setMonitorName(nameKey, e.currentTarget.value);
+                                setEditingMonitorKey(null);
+                              } else if (e.key === "Escape") {
+                                setEditingMonitorKey(null);
+                              }
+                            }}
+                            className="w-32 h-[26px] px-2 rounded-md bg-surface-container-high border border-primary/60 font-label-md text-label-md text-on-surface text-center outline-none"
+                          />
+                        ) : (
+                          <button
+                            disabled={colorActionBusy}
+                            onClick={() => handleMonitorChange(monitor.device_id)}
+                            title={getMonitorDisplayName(monitor)}
+                            className={`group relative w-full h-[26px] flex items-center justify-center px-3 rounded-md font-label-md text-label-md transition-colors duration-200 whitespace-nowrap ${
+                              isSelected
+                                ? "text-on-surface"
+                                : "text-on-surface-variant hover:text-on-surface"
+                            }`}
+                          >
+                            <span className="truncate">{getMonitorDisplayName(monitor)}</span>
+                            {/* 编辑图标悬浮覆盖在标签右缘，不占布局宽度 */}
+                            <span
+                              role="button"
+                              data-name="monitor-rename-trigger"
+                              title="重命名显示器"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setEditingMonitorKey(nameKey);
+                              }}
+                              className="absolute right-0.5 top-1/2 -translate-y-1/2 w-5 h-5 rounded-full bg-surface-container shadow-sm flex items-center justify-center text-on-surface-variant opacity-0 group-hover:opacity-100 hover:!opacity-100 hover:!text-on-surface transition-opacity"
+                            >
+                              <Icon name="edit" className="text-[13px]" />
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {/* Sliding indicator */}
+                  <span
+                    className="absolute inset-y-[3px] rounded-md bg-surface-container shadow-sm transition-all duration-300 ease-out motion-reduce:transition-none"
+                    style={{ left: `${indicator.left}px`, width: `${indicator.width}px` }}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <span className="hidden lg:inline shrink-0 text-[11.5px] text-on-surface-variant/65">
+              悬停标签可重命名显示器
+            </span>
+          </div>
+        )}
+
+        <div className="flex-1 min-h-0 grid grid-cols-12 gap-md p-md items-stretch">
           <div data-name="profile-panel" className="col-span-3 flex flex-col min-h-0 h-full">
             <ProfileList
               refreshKey={iccRefreshKey}
@@ -1682,6 +1824,7 @@ function App() {
               onIncludeResolutionChange={
                 resolutionSaveControlVisible ? setIncludeResolution : undefined
               }
+              onPendingConfirmation={setResolutionConfirm}
             />
             <PreviewImage showToast={showToast} />
             {/* 应用方案的部分成功/失败说明：分辨率被兼容跳过、颜色已应用或失败。
@@ -1712,8 +1855,9 @@ function App() {
         </div>
       </main>
 
-      {activeView === "market" && planMarketEnabled ? (
+      {planMarketEnabled && (marketEverOpened || activeView === "market") ? (
         <PlanMarketView
+          visible={activeView === "market"}
           publishEnabled={planMarketPublishEnabled}
           flagsReady={featureFlags.state.source === "remote"}
           session={session}
@@ -1731,7 +1875,7 @@ function App() {
           currentResolution={includeResolution ? currentResolution : null}
           activeProfile={activeProfile}
           selectedDeviceId={selectedDeviceId}
-          onOpenLogin={() => setShowAuthModal(true)}
+          onOpenLogin={openAuthModal}
           onPlanImported={async (_name, importedIcc) => {
             await refreshConfigs();
             if (importedIcc) setIccRefreshKey((value) => value + 1);
@@ -1866,6 +2010,21 @@ function App() {
         open={showClosePrompt}
         initialCloseToTray={closePromptInitialTray}
         onSelect={handleClosePromptSelect}
+      />
+
+      <ResolutionConfirmModal
+        confirmation={resolutionConfirm}
+        monitorName={
+          resolutionConfirm
+            ? (() => {
+                const m = monitors.find((item) => item.device_id === resolutionConfirm.device_id);
+                return m ? getMonitorDisplayName(m) : resolutionConfirm.device_id;
+              })()
+            : undefined
+        }
+        busy={resolutionConfirmBusy}
+        onConfirm={handleConfirmResolution}
+        onRevert={handleRevertResolution}
       />
 
       <IccEffectPreviewModal

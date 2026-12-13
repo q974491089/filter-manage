@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from "react";
 import { invoke } from "../lib/ipc";
 import Select from "./Select";
 import Toggle from "./Toggle";
+import type { PendingResolutionConfirmation } from "./ResolutionConfirmModal";
 
 /** 对应后端 icc::DisplayModeList / DisplayModeInfo */
 interface DisplayModeInfo {
@@ -59,6 +60,8 @@ interface DisplayResolutionProps {
   includeResolution?: boolean;
   /** 保存范围开关变化回调；与 includeResolution 成对提供，不传 = 不显示开关 */
   onIncludeResolutionChange?: (value: boolean) => void;
+  /** 动态切换后后端挂接了 15 秒自动回滚确认守卫，同步给 App 展示确认弹窗 */
+  onPendingConfirmation?: (pending: PendingResolutionConfirmation) => void;
 }
 
 function DisplayResolution({
@@ -69,6 +72,7 @@ function DisplayResolution({
   refreshKey,
   includeResolution = false,
   onIncludeResolutionChange,
+  onPendingConfirmation,
 }: DisplayResolutionProps) {
   const [modes, setModes] = useState<DisplayModeInfo[]>([]);
   const [current, setCurrent] = useState<DisplayModeList["current"]>(null);
@@ -135,16 +139,23 @@ function DisplayResolution({
     localStorage.setItem("resolutionRatioFilter", value);
   };
 
-  /** 切分辨率：不带 @Hz，刷新率由后端择优（优先保持当前值） */
+  /** 切分辨率：不带 @Hz，刷新率由后端择优（优先保持当前值且不盲目跳升） */
   const handleResolutionChange = async (value: string) => {
     const [width, height] = value.split("x").map(Number);
     if (!width || !height || !deviceId) return;
     if (current && current.width === width && current.height === height) return;
     setApplying(true);
     try {
-      // 走方案同款应用路径：登记还原点，之后应用不带分辨率的方案可自动还原
-      await invoke("apply_config_resolution", { deviceId, resolution: `${width}x${height}` });
-      showToast("success", `分辨率已切换为 ${width} × ${height}`);
+      // 走两段式动态切换：先不写注册表并启动后端 15 秒自动回滚，待用户确认保留后再落盘
+      const pending = await invoke<PendingResolutionConfirmation | null>("apply_config_resolution", {
+        deviceId,
+        resolution: `${width}x${height}`,
+      });
+      if (pending) {
+        onPendingConfirmation?.(pending);
+      } else {
+        showToast("success", `分辨率已切换为 ${width} × ${height}`);
+      }
     } catch (err) {
       showToast("error", `分辨率切换失败: ${err}`);
     } finally {
@@ -160,11 +171,15 @@ function DisplayResolution({
     if (current.refresh_rate === hz) return;
     setApplying(true);
     try {
-      await invoke("apply_config_resolution", {
+      const pending = await invoke<PendingResolutionConfirmation | null>("apply_config_resolution", {
         deviceId,
         resolution: `${current.width}x${current.height}@${hz}`,
       });
-      showToast("success", `刷新率已切换为 ${hz} Hz`);
+      if (pending) {
+        onPendingConfirmation?.(pending);
+      } else {
+        showToast("success", `刷新率已切换为 ${hz} Hz`);
+      }
     } catch (err) {
       showToast("error", `刷新率切换失败: ${err}`);
     } finally {
@@ -198,7 +213,7 @@ function DisplayResolution({
           />
         </div>
         <div
-          className="shrink-0"
+          className={`shrink-0 ${applying ? "pointer-events-none opacity-50" : ""}`}
           style={{
             minWidth: estimateSelectWidth([
               ...(currentMode?.refresh_rates ?? []).map((r) => `${r} Hz`),

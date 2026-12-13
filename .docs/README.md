@@ -1,5 +1,39 @@
 # Agent 内部文档
 
+### 缺陷修复 — 2026-12-12 · 分辨率安全切换、AMD 花屏诱因治理与 15 秒自动回滚保护
+
+修复用户反馈的「AMD 切换分辨率后花屏且重启无法恢复，只能重装系统」严重缺陷：彻底停止未确认前写入 `CDS_UPDATEREGISTRY`，补齐后端独立 15 秒自动回滚看门狗与前端防误触倒计时弹窗，并治理模式枚举、刷新率择优、手拼不完整 `DEVMODEW` 与切模式后 0ms 紧跟色彩写入等高危隐患。
+
+| 类型 | 端 | 说明 | 涉及文件 | 文档 |
+|------|----|------|---------|------|
+| 修复 | 客户端 Rust | 重写 `EnumDisplaySettingsExW` 安全过滤（剔除 `DM_INTERLACED`/`DM_GRAYSCALE`/低色深/方向不一致，取消 1024 上限截断）、安全刷新率择优（不盲目跳升超当前 Hz）及完整 `DEVMODEW` 复用（匹配 `dmDisplayFixedOutput`、清零 `dmDriverExtra`、剥离 `DM_POSITION`）；实现独立看门狗线程 `ResolutionGuard`（先 `dwFlags = 0` 动态切换、15 秒超时与退出自动还原、仅手动明确确认后写注册表）；命令改为 `async` + `spawn_blocking`；新增 5 项单测 | `src-tauri/src/{icc.rs,lib.rs}` | [icc.md](./api/icc.md#分辨率安全切换模式过滤与-15-秒自动回滚2026-12-12) |
+| 修复 | 客户端 Rust | UI 方案与托盘/快捷键/进程监听切换分辨率统一走动态模式（不污染注册表），切模式成功后增加 `250ms` 稳定缓冲再执行 WCS ICC / Gamma LUT / ADLX 写入；UI 方案切换同步接入 15 秒确认保护 | `src-tauri/src/{color_backend.rs,tray.rs}` | [icc.md](./api/icc.md#分辨率安全切换模式过滤与-15-秒自动回滚2026-12-12) |
+| 新功能 | 客户端前端 | 新增 `ResolutionConfirmModal` 倒计时确认弹窗（默认聚焦「立即还原」且 `Esc` 立即还原，防止花屏/黑屏盲按确认）；`DisplayResolution` 禁用切换中刷新率下拉并联动确认流程；`App.tsx` 挂载补查 `get_pending_resolution_confirmation` + 订阅 `resolution-confirmation-changed` 防事件竞态 | `src/components/{ResolutionConfirmModal.tsx,DisplayResolution.tsx}`, `src/App.tsx` | [icc.md](./api/icc.md#分辨率安全切换模式过滤与-15-秒自动回滚2026-12-12) |
+
+验证：Rust `cargo check --all-targets --locked` 零警告、`cargo test --lib --locked -- --test-threads=1`（225 通过、2 忽略）；前端 `npx tsc --noEmit`、`node --test src/lib/*.test.mjs`（149/149）与 `npm run build` 全部通过。未触碰宿主屏幕切换，真实 AMD 硬件真机验证待用户实测。
+
+### 新功能 — 2026-12-09 · 内置头像动态管理（R2 存储 + 外链 CDN 扩展）与统一管理台双模式适配
+
+新增全栈内置头像后台管理能力：数据库仅存相对 `object_key`（或可选外部 HTTPS `custom_url`），默认基址由 `AVATAR_PUBLIC_BASE` 控制，复用现有 R2 Worker 链路并支持前端自动压成 `256×256 WebP`，方便后续无痛接入腾讯云 EdgeOne / 七牛云 / 多吉云等存储；同时升级统一管理台 `/icc` 按当前环境能力自动切换「方案广场 / 旧 ICC 市场」。
+
+| 类型 | 端 | 说明 | 涉及文件 | 文档 |
+|------|----|------|---------|------|
+| 新功能 | Go market API | 新增 `internal/avatars` 幂等建表与 12 款默认头像 seed、30s 缓存与引用计数删除保护；新增 `GET /api/market/avatars` 及 `/api/internal/icc/avatars/items*` 管理端点；`planmarket` 与 `share` 切换为动态头像白名单校验 | API `internal/avatars/*`, `internal/api/avatars*.go`, `internal/api/market.go`, `internal/planmarket/*`, `internal/share/*`, `cmd/market/main.go` | [avatars.md](./api/avatars.md) |
+| 新功能 | 管理后台 Admin | 新增 `/avatars`「内置头像」管理页（支持上传至 R2 自动压 `256×256 WebP` 或录入外部 HTTPS CDN 链接、自定义分组、裁切焦点实时预览、停用与引用删除保护、旧后端 404 优雅降级）；`/icc` 路由按环境特征自动适配「方案广场」与旧「ICC 市场」 | Admin `config/routes.ts`, `src/services/avatars*.ts`, `src/pages/avatars/*`, `src/app.tsx`, `src/utils/adminEnv*.ts`, `src/pages/icc/{index*,PlanMarketPage.tsx,legacy/*}` | [avatars.md](./api/avatars.md) |
+| 新功能 | 客户端前端 | `src/lib/avatars.ts` + `remoteAvatars.ts` + `useAvatarCatalog.ts` 支持拉取并按环境缓存 `/api/market/avatars`，未变更的内置 12 图保留本地零延迟路径，后台新增头像与分组自动同步至「我的信息 / 分享 / 方案广场」 | `src/lib/{avatars.ts,shareAvatars.ts,remoteAvatars*.ts}`, `src/hooks/useAvatarCatalog.ts`, `src/components/{AccountAvatar,SharedAvatar,AvatarPicker,ShareAvatarPicker}.tsx` | [avatars.md](./api/avatars.md) |
+
+### 缺陷修复 — 2026-12-07 · Windows 11 ACM 下 WCS 默认 ICC 未清除导致开机与开副屏回弹
+
+修复 Windows 11 自动色彩管理（ACM）开启时，恢复默认方案误跳过 WCS 默认 ICC 更新，导致旧自定义 ICC 滞留主屏 WCS 关联并在开机自启及开关副屏时被 Windows Calibration Loader 回弹覆盖的问题。
+
+| 类型 | 端 | 说明 | 涉及文件 | 文档 |
+|------|----|------|---------|------|
+| 修复 | 客户端 Rust | `query_profile_association` 与 `prepare_icc_profile_standard` 改用 `CPST_STANDARD_DISPLAY_COLOR_MODE`（7）优先、旧系统回退 `CPST_NONE`（4）；`WcsGetUsePerUserProfiles` 失败不再误回退 GDI 虚拟 sRGB；`apply_icc_profile_standard` 复用单次解析的 `target`；新增 2 项 WCS 子类型与 ACM 回归单测 | `src-tauri/src/icc.rs` | [icc.md](./api/icc.md#windows-11-acmhdr-下-wcs-默认-icc-关联与多屏回弹修复2026-12-07) |
+| 修复 | 客户端 Rust | 开放 `color_backend::schedule_preset_settle` 给 crate 内调用，托盘/启动/快捷键的非 watcher 标准后端应用补充 250ms/750ms 有界回读补写，防止 WCS 写入后异步 Calibration Loader 覆盖曲线 | `src-tauri/src/color_backend.rs`, `src-tauri/src/tray.rs` | [icc.md](./api/icc.md#windows-11-acmhdr-下-wcs-默认-icc-关联与多屏回弹修复2026-12-07) |
+| 改进 | 客户端前端 | `monitors-changed` 监听增加 `selectedMonitorPnpRef`，按物理 `pnp_id` 跟随已选显示器，避免开关副屏触发 `\\.\DISPLAY*` 重编号时选屏偏移 | `src/App.tsx` | [icc.md](./api/icc.md#windows-11-acmhdr-下-wcs-默认-icc-关联与多屏回弹修复2026-12-07) |
+
+验证：Rust `cargo check --all-targets --locked` 零警告、`cargo test --lib --locked -- --test-threads=1`（220 通过、2 忽略）、`live_primary_icc_query_probe` 探针通过，并在本机 Windows 11 24H2（ACM 开启）实测主屏注册表 `ICMProfile` 已恢复为 `sRGB Color Space Profile.icm`；前端 `npx tsc --noEmit` 与 `node --test src/lib/*.test.mjs`（143/143）通过。无 IPC/配置格式变更，未重新打包正式安装包（本机自启计划任务仍指向旧版安装目录，需重装新包验证真实重启自启）。
+
 ### 开发中 — 2026-12-06 · 方案广场（Plan Market）全栈实现（`feature/plan-market`）
 
 将历史隐藏的纯 ICC 市场正式升级为「方案广场（Plan Market）」：统一以完整配色方案（色彩参数 + 可选分辨率 + 可选 1 个 ICC）为单位，采用「浏览导入免登录、发布互动强登录、先发后审 + 仅内置场景本地渲染 + 后台两级动态分类管控 + 封禁联动下架 + 独立父子开关 `plan_market` / `plan_market_publish` 前后端与服务端 503 硬门控」架构，并行互补既有「方案分享」且保持 `POST /api/market/submissions/token` 零回归、R2 永不物理删除。

@@ -743,7 +743,12 @@ pub async fn set_display_color_backend(
 // This is independent of debug recording and never restarts ICC, DVC or resolution.
 const PRESET_SETTLE_DELAYS_MS: [u64; 2] = [250, 750];
 
-fn schedule_preset_settle(device_id: &str, name: &str, generation: u64, expected: [u16; 768]) {
+pub(crate) fn schedule_preset_settle(
+    device_id: &str,
+    name: &str,
+    generation: u64,
+    expected: [u16; 768],
+) {
     let Ok(cap) = display_capability::inspect(device_id) else {
         return;
     };
@@ -781,6 +786,7 @@ fn schedule_preset_settle(device_id: &str, name: &str, generation: u64, expected
 
 #[tauri::command]
 pub async fn apply_display_color_config(
+    app: tauri::AppHandle,
     device_id: Option<String>,
     config: config::ColorConfig,
 ) -> Result<ColorApplyResult, String> {
@@ -788,16 +794,27 @@ pub async fn apply_display_color_config(
         let did = nvidia::resolve_display_id(device_id);
         let _latch = nvidia::begin_external_write();
         let mut warnings = Vec::new();
-        let resolution = match icc::apply_preset_resolution_state(
+        let resolution = match icc::apply_preset_resolution_state_with_guard(
+            Some(&app),
             Some(did.clone()),
             config.resolution.as_deref(),
+            icc::ResolutionGuardPolicy::Confirm {
+                persist_on_confirm: false,
+            },
         ) {
-            Ok(result) => result,
+            Ok((result, _)) => result,
             Err(error) => {
                 warnings.push(format!("分辨率应用失败：{error}"));
                 icc::PresetResolutionResult::Unchanged
             }
         };
+        // 模式切换后留出驱动/链路/DWM 稳定窗口，避免 0ms 紧跟触发 WCS/LUT/ADLX 写入
+        if matches!(
+            resolution,
+            icc::PresetResolutionResult::Applied | icc::PresetResolutionResult::Restored
+        ) {
+            std::thread::sleep(icc::RESOLUTION_SETTLE_DELAY);
+        }
         warnings.extend(apply_config_locked(&did, &config)?);
         let status = status_for(&did)?;
         if status.active_backend == "standard" {

@@ -82,6 +82,7 @@ pub(crate) fn shutdown_runtime(app: &tauri::AppHandle) {
     cloud_sync::cancel_auto_sync();
     process_watcher::stop_watcher();
     foreground_watch::shutdown();
+    icc::shutdown_resolution_guard();
     color_backend::shutdown();
     amd::shutdown();
     app.cleanup_before_exit();
@@ -191,6 +192,9 @@ pub fn run() {
             // WM_DISPLAYCHANGE 同时独立发出颜色环境变化信号给恢复调度
             display_watch::start(&handle);
 
+            // 分辨率切换 15 秒自动回滚看门狗（后端独立倒计时，防花屏/WebView 卡死）
+            icc::init_resolution_guard(&handle);
+
             // 前台窗口监听（EVENT_SYSTEM_FOREGROUND，带消息循环的专用线程）：
             // 恢复调度的前台事件源；注册失败只记日志，不影响原有监听
             foreground_watch::start();
@@ -242,6 +246,9 @@ pub fn run() {
             icc::set_display_mode,
             icc::apply_config_resolution,
             icc::apply_preset_resolution,
+            icc::get_pending_resolution_confirmation,
+            icc::confirm_resolution_change,
+            icc::revert_resolution_change,
             icc::restore_default_icc_profile,
             icc::import_icc_profile,
             icc::delete_icc_profile,

@@ -2,7 +2,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use winreg::enums::*;
 use winreg::RegKey;
 
@@ -343,22 +343,47 @@ fn resolve_device_pnp(target: Option<String>) -> Result<String, String> {
         .ok_or("No monitors found".to_string())
 }
 
-// ---------- 显示模式（分辨率）枚举与切换 ----------
+// ---------- 显示模式（分辨率）枚举与安全切换 ----------
 //
 // 与 get_display_monitors 相同的动态加载模式：user32 的 EnumDisplaySettingsExW /
-// ChangeDisplaySettingsExW 不通过 windows crate 静态链接，避免引入
-// Win32_Graphics_Display feature。DEVMODEW 按 MSDN 布局手写（联合体取显示器分支：
-// POINTL + 2×DWORD 与打印机分支 8×SHORT 大小对齐一致）。
+// ChangeDisplaySettingsExW 不通过 windows crate 静态链接。DEVMODEW 按 MSDN 布局
+// 定义（联合体取显示器分支：POINTL + 2×DWORD 与打印机分支 8×SHORT 大小对齐一致，
+// 总计 220 字节，由单元测试校验布局偏移）。
+//
+// 安全准则（避免 AMD 等驱动切分辨率花屏后写死注册表导致重启无法恢复）：
+// 1. 枚举与切换严格过滤隔行（DM_INTERLACED）、灰度（DM_GRAYSCALE）、非匹配色深与
+//    非当前旋转方向模式，并移除旧的 1024 上限截断；
+// 2. 切换时直接复用 EnumDisplaySettingsExW 返回的完整 DEVMODEW（保留色深、标志、
+//    缩放方式与驱动版本字段，清零 dmDriverExtra 防止越界读取），不从零手拼；
+// 3. 任何切换均先以 dwFlags = 0 动态生效（绝不直接写 CDS_UPDATEREGISTRY），由后端
+//    独立看门狗线程倒计时 15 秒等待用户确认；超时或退出未确认时自动还原原始 DEVMODEW，
+//    仅在手动切换明确点击「保留」后才落盘注册表。
 
 const ENUM_CURRENT_SETTINGS: u32 = 0xFFFF_FFFF;
+const DM_POSITION: u32 = 0x0000_0020;
+const DM_DISPLAYORIENTATION: u32 = 0x0000_0080;
+const DM_BITSPERPEL: u32 = 0x0004_0000;
 const DM_PELSWIDTH: u32 = 0x0008_0000;
 const DM_PELSHEIGHT: u32 = 0x0010_0000;
+const DM_DISPLAYFLAGS: u32 = 0x0020_0000;
 const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
+const DM_DISPLAYFIXEDOUTPUT: u32 = 0x2000_0000;
+const DM_GRAYSCALE: u32 = 0x0000_0001;
+const DM_INTERLACED: u32 = 0x0000_0002;
+const DMDFO_DEFAULT: u32 = 0;
 const CDS_UPDATEREGISTRY: u32 = 0x0000_0001;
 const CDS_TEST: u32 = 0x0000_0002;
-const DM_SPECVERSION: u16 = 0x0400;
+const MAX_ENUM_DISPLAY_MODES: u32 = 8192;
+
+/// 切换分辨率后等待用户确认保留的超时秒数（与 Windows 显示设置保持一致）。
+const RESOLUTION_CONFIRM_TIMEOUT_SECS: u64 = 15;
+/// 方案路径切换分辨率后给驱动/链路训练/DWM 的短暂稳定缓冲，避免 0ms 紧跟写入 ICC/LUT/ADLX。
+pub(crate) const RESOLUTION_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+/// 前端监听分辨率确认状态变更的事件名。
+const RESOLUTION_CONFIRM_EVENT: &str = "resolution-confirmation-changed";
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 #[allow(non_snake_case)]
 #[allow(clippy::upper_case_acronyms)]
 struct DEVMODEW {
@@ -473,16 +498,30 @@ fn disp_change_error(code: i32) -> String {
 pub struct DisplayModeInfo {
     pub width: u32,
     pub height: u32,
-    /// 该分辨率下驱动提供的全部刷新率，降序
+    /// 该分辨率下驱动提供的全部安全刷新率（已剔除隔行与非匹配色深），降序
     pub refresh_rates: Vec<u32>,
     pub is_current: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct CurrentDisplayMode {
     pub width: u32,
     pub height: u32,
     pub refresh_rate: u32,
+}
+
+impl CurrentDisplayMode {
+    fn from_devmode(dm: &DEVMODEW) -> Self {
+        Self {
+            width: dm.dmPelsWidth,
+            height: dm.dmPelsHeight,
+            refresh_rate: dm.dmDisplayFrequency,
+        }
+    }
+
+    fn label(&self) -> String {
+        format!("{}x{}@{}Hz", self.width, self.height, self.refresh_rate)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -492,71 +531,282 @@ pub struct DisplayModeList {
     pub current: Option<CurrentDisplayMode>,
 }
 
-/// 枚举指定显示器支持的显示模式，按分辨率去重（同分辨率聚合全部刷新率），
-/// 面积降序排列，并携带当前正在使用的分辨率与刷新率。
-#[tauri::command]
-pub fn get_display_modes(device_id: Option<String>) -> Result<DisplayModeList, String> {
-    let device_name = resolve_display_device_name(device_id)?;
-    let device_wide = wide_c_string(&device_name);
+/// 待用户确认的分辨率切换状态（供前端倒计时弹窗渲染与刷新同步）。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PendingResolutionConfirmation {
+    pub token: u64,
+    pub device_id: String,
+    pub previous: CurrentDisplayMode,
+    pub target: CurrentDisplayMode,
+    pub remaining_ms: u64,
+    pub timeout_secs: u64,
+    pub persist_on_confirm: bool,
+}
+
+/// 分辨率确认守卫状态变更事件（先更新内存状态再 emit，防止前端挂载竞态）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ResolutionConfirmationEvent {
+    Pending {
+        confirmation: PendingResolutionConfirmation,
+    },
+    Confirmed {
+        token: u64,
+        device_id: String,
+        target: CurrentDisplayMode,
+        persisted: bool,
+    },
+    RevertedManual {
+        token: u64,
+        device_id: String,
+        previous: CurrentDisplayMode,
+    },
+    RevertedTimeout {
+        token: u64,
+        device_id: String,
+        previous: CurrentDisplayMode,
+    },
+    Cleared,
+}
+
+/// 切换分辨率时是否需要挂接 15 秒自动回滚确认守卫。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolutionGuardPolicy {
+    /// 后台自动路径（托盘/快捷键/进程监听/启动恢复）：不弹窗，但仍只做动态切换（不写注册表）。
+    None,
+    /// 前台交互路径：切换后立即启动后端 15 秒自动回滚计时器，并在确认时按需写入注册表。
+    Confirm { persist_on_confirm: bool },
+}
+
+fn required_bpp(current: Option<&DEVMODEW>) -> u32 {
+    current
+        .filter(|c| c.dmBitsPerPel > 0)
+        .map(|c| c.dmBitsPerPel)
+        .unwrap_or(32)
+}
+
+/// 过滤驱动枚举出的危险/不兼容显示模式：
+/// - 剔除宽高/刷新率为 0 的无效条目；
+/// - 剔除隔行扫描（DM_INTERLACED）与灰度（DM_GRAYSCALE）模式——AMD/HDMI 切隔行极易花屏；
+/// - 仅保留与当前色深一致（通常 32 bpp）的条目，避免误落 8/16-bit 兼容模式；
+/// - 保持与当前屏幕旋转方向一致，不意外触发横竖屏翻转。
+fn is_safe_display_mode(dm: &DEVMODEW, current: Option<&DEVMODEW>) -> bool {
+    if dm.dmPelsWidth == 0 || dm.dmPelsHeight == 0 || dm.dmDisplayFrequency == 0 {
+        return false;
+    }
+    if (dm.dmDisplayFlags & (DM_INTERLACED | DM_GRAYSCALE)) != 0 {
+        return false;
+    }
+    if dm.dmBitsPerPel != required_bpp(current) {
+        return false;
+    }
+    if let Some(cur) = current {
+        let both_specify_orient =
+            (cur.dmFields & DM_DISPLAYORIENTATION) != 0 && (dm.dmFields & DM_DISPLAYORIENTATION) != 0;
+        if both_specify_orient && dm.dmDisplayOrientation != cur.dmDisplayOrientation {
+            return false;
+        }
+    }
+    true
+}
+
+/// 在目标分辨率的安全刷新率集合中择优：
+/// - 显式指定 `@Hz` 时必须精确命中；
+/// - 缺省时优先保持当前刷新率；若目标分辨率无该值，优先取不超过当前刷新率的最高值
+///   （避免当前 60Hz/144Hz 时盲目跳升到超频/线材带宽临界高刷），若全部高于当前值则
+///   取最接近当前值的最低刷新率（如 59Hz → 60Hz 而非跳到 144Hz）。
+fn select_target_refresh_rate(
+    available_freqs: &[u32],
+    current_freq: u32,
+    requested: Option<u32>,
+    width: u32,
+    height: u32,
+) -> Result<u32, String> {
+    if available_freqs.is_empty() {
+        return Err(format!("Display mode {}x{} not supported", width, height));
+    }
+    if let Some(hz) = requested {
+        if available_freqs.contains(&hz) {
+            return Ok(hz);
+        }
+        return Err(format!(
+            "Refresh rate {} Hz not supported at {}x{}",
+            hz, width, height
+        ));
+    }
+    if current_freq > 0 {
+        if available_freqs.contains(&current_freq) {
+            return Ok(current_freq);
+        }
+        if let Some(&best_le) = available_freqs.iter().filter(|&&f| f <= current_freq).max() {
+            return Ok(best_le);
+        }
+        return Ok(*available_freqs.iter().min().unwrap());
+    }
+    if available_freqs.contains(&60) {
+        Ok(60)
+    } else {
+        Ok(*available_freqs.iter().min().unwrap())
+    }
+}
+
+/// 清理准备下发给 ChangeDisplaySettingsExW 的枚举 DEVMODEW：
+/// 复用驱动返回的完整结构体（保留色深/标志/缩放/驱动版本），强制 dmSize 正确、
+/// dmDriverExtra 归零（防止尾随私有数据越界读取），并清除 DM_POSITION 避免破坏多屏坐标。
+fn sanitize_target_devmode(dm: &DEVMODEW) -> DEVMODEW {
+    let mut out = *dm;
+    out.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+    out.dmDriverExtra = 0;
+    out.dmFields |=
+        DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL | DM_DISPLAYFLAGS;
+    out.dmFields &= !DM_POSITION;
+    out
+}
+
+/// 清理用于回滚还原的原始 DEVMODEW（来自 ENUM_CURRENT_SETTINGS）。
+fn sanitize_restore_devmode(dm: &DEVMODEW, include_position: bool) -> DEVMODEW {
+    let mut out = *dm;
+    out.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+    out.dmDriverExtra = 0;
+    out.dmFields |=
+        DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL | DM_DISPLAYFLAGS;
+    if !include_position {
+        out.dmFields &= !DM_POSITION;
+    }
+    out
+}
+
+/// 从驱动枚举出的全部 DEVMODEW 中选出最匹配且安全的一条完整结构体。
+/// 优先匹配与当前模式一致的 dmDisplayFixedOutput（缩放模式），其次 DMDFO_DEFAULT (0)。
+fn select_target_devmode(
+    candidates: &[DEVMODEW],
+    current: Option<&DEVMODEW>,
+    width: u32,
+    height: u32,
+    refresh_rate: Option<u32>,
+) -> Result<DEVMODEW, String> {
+    let matching: Vec<&DEVMODEW> = candidates
+        .iter()
+        .filter(|dm| {
+            dm.dmPelsWidth == width
+                && dm.dmPelsHeight == height
+                && is_safe_display_mode(dm, current)
+        })
+        .collect();
+
+    let mut freqs: Vec<u32> = Vec::new();
+    for dm in &matching {
+        if !freqs.contains(&dm.dmDisplayFrequency) {
+            freqs.push(dm.dmDisplayFrequency);
+        }
+    }
+
+    let current_freq = current.map(|c| c.dmDisplayFrequency).unwrap_or(0);
+    let target_freq = select_target_refresh_rate(&freqs, current_freq, refresh_rate, width, height)?;
+
+    let preferred_fixed = current
+        .filter(|c| (c.dmFields & DM_DISPLAYFIXEDOUTPUT) != 0)
+        .map(|c| c.dmDisplayFixedOutput)
+        .unwrap_or(DMDFO_DEFAULT);
+
+    let at_freq: Vec<&DEVMODEW> = matching
+        .into_iter()
+        .filter(|dm| dm.dmDisplayFrequency == target_freq)
+        .collect();
+
+    let chosen = at_freq
+        .iter()
+        .copied()
+        .find(|dm| dm.dmDisplayFixedOutput == preferred_fixed)
+        .or_else(|| {
+            at_freq
+                .iter()
+                .copied()
+                .find(|dm| dm.dmDisplayFixedOutput == DMDFO_DEFAULT)
+        })
+        .or_else(|| at_freq.first().copied())
+        .ok_or_else(|| {
+            format!(
+                "Display mode {}x{}@{}Hz not supported",
+                width, height, target_freq
+            )
+        })?;
+
+    Ok(sanitize_target_devmode(chosen))
+}
+
+fn build_display_mode_list(
+    candidates: &[DEVMODEW],
+    current: Option<&DEVMODEW>,
+) -> DisplayModeList {
+    // (宽, 高) -> 该分辨率下全部安全刷新率
+    let mut best: Vec<(u32, u32, Vec<u32>)> = Vec::new();
+    for dm in candidates {
+        if !is_safe_display_mode(dm, current) {
+            continue;
+        }
+        let (w, h, freq) = (dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency);
+        match best.iter_mut().find(|(bw, bh, _)| *bw == w && *bh == h) {
+            Some((_, _, rates)) => {
+                if !rates.contains(&freq) {
+                    rates.push(freq);
+                }
+            }
+            None => best.push((w, h, vec![freq])),
+        }
+    }
+
+    best.sort_by_key(|(w, h, _)| std::cmp::Reverse(*w as u64 * *h as u64));
+    let modes = best
+        .into_iter()
+        .map(|(w, h, mut rates)| {
+            rates.sort_unstable_by(|a, b| b.cmp(a));
+            DisplayModeInfo {
+                width: w,
+                height: h,
+                refresh_rates: rates,
+                is_current: current.is_some_and(|c| c.dmPelsWidth == w && c.dmPelsHeight == h),
+            }
+        })
+        .collect();
+
+    let current_info = current.map(CurrentDisplayMode::from_devmode);
+    DisplayModeList {
+        modes,
+        current: current_info,
+    }
+}
+
+/// 枚举指定显示器的当前 DEVMODEW 与驱动支持的全部原始模式列表。
+fn enumerate_raw_display_modes(device_name: &str) -> Result<(Option<DEVMODEW>, Vec<DEVMODEW>), String> {
+    let device_wide = wide_c_string(device_name);
 
     unsafe {
         let user32 = windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::w!("user32.dll"))
             .map_err(|e| format!("Failed to load user32.dll: {}", e))?;
-        let result = (|| -> Result<DisplayModeList, String> {
+        let result = (|| -> Result<(Option<DEVMODEW>, Vec<DEVMODEW>), String> {
             let enum_fn: FnEnumDisplaySettingsExW = std::mem::transmute(
-                windows::Win32::System::LibraryLoader::GetProcAddress(user32, windows::core::s!("EnumDisplaySettingsExW"))
-                    .ok_or("EnumDisplaySettingsExW not found")?,
+                windows::Win32::System::LibraryLoader::GetProcAddress(
+                    user32,
+                    windows::core::s!("EnumDisplaySettingsExW"),
+                )
+                .ok_or("EnumDisplaySettingsExW not found")?,
             );
 
             let mut current: DEVMODEW = Default::default();
             let has_current =
                 enum_fn(device_wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut current, 0) != 0;
 
-            // (宽, 高) -> 该分辨率下全部刷新率
-            let mut best: Vec<(u32, u32, Vec<u32>)> = Vec::new();
-            for mode_num in 0..1024u32 {
+            let mut candidates = Vec::new();
+            for mode_num in 0..MAX_ENUM_DISPLAY_MODES {
                 let mut dm: DEVMODEW = Default::default();
                 if enum_fn(device_wide.as_ptr(), mode_num, &mut dm, 0) == 0 {
                     break;
                 }
-                let (w, h, freq) = (dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency);
-                if w == 0 || h == 0 || freq == 0 {
-                    continue;
-                }
-                match best.iter_mut().find(|(bw, bh, _)| *bw == w && *bh == h) {
-                    Some((_, _, rates)) => {
-                        if !rates.contains(&freq) {
-                            rates.push(freq);
-                        }
-                    }
-                    None => best.push((w, h, vec![freq])),
-                }
+                candidates.push(dm);
             }
 
-            best.sort_by_key(|(w, h, _)| std::cmp::Reverse(*w as u64 * *h as u64));
-            let modes = best
-                .into_iter()
-                .map(|(w, h, mut rates)| {
-                    rates.sort_unstable_by(|a, b| b.cmp(a));
-                    DisplayModeInfo {
-                        width: w,
-                        height: h,
-                        refresh_rates: rates,
-                        is_current: has_current && current.dmPelsWidth == w && current.dmPelsHeight == h,
-                    }
-                })
-                .collect();
-
-            let current_info = if has_current {
-                Some(CurrentDisplayMode {
-                    width: current.dmPelsWidth,
-                    height: current.dmPelsHeight,
-                    refresh_rate: current.dmDisplayFrequency,
-                })
-            } else {
-                None
-            };
-            Ok(DisplayModeList { modes, current: current_info })
+            Ok((has_current.then_some(current), candidates))
         })();
 
         let _ = windows::Win32::Foundation::FreeLibrary(user32);
@@ -564,106 +814,62 @@ pub fn get_display_modes(device_id: Option<String>) -> Result<DisplayModeList, S
     }
 }
 
-/// 切换指定显示器分辨率的实际执行（无门闩）。调用方必须已持颜色写门闩：
-/// 手动命令入口负责加闩并递增代号（显示模式切换同样可能重置曲线、使旧恢复
-/// 所有权失效）；方案应用路径在整组应用的门闩作用域内调用本函数。
-/// refresh_rate 传 Some(hz) 时精确指定刷新率（驱动枚举里不存在则报错）；None 时
-/// 优先保持当前值（目标分辨率支持时），否则取该分辨率下的最高刷新率。
-/// 先 CDS_TEST 验证再正式应用。
-pub(crate) fn set_display_mode_unlocked(
-    device_id: Option<String>,
-    width: u32,
-    height: u32,
-    refresh_rate: Option<u32>,
+/// 底层 Win32 模式提交：`persist_registry = false` 时仅动态生效（`dwFlags = 0`），绝不写注册表；
+/// `persist_registry = true` 仅在用户明确点击「保留」确认画面正常后才调用。
+fn apply_devmode_win32(
+    device_name: &str,
+    dm: &DEVMODEW,
+    persist_registry: bool,
+    test_first: bool,
 ) -> Result<(), String> {
-    let device_name = resolve_display_device_name(device_id)?;
-    let device_wide = wide_c_string(&device_name);
+    let device_wide = wide_c_string(device_name);
+    let mut dm = *dm;
+    dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+    dm.dmDriverExtra = 0;
 
     unsafe {
         let user32 = windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::w!("user32.dll"))
             .map_err(|e| format!("Failed to load user32.dll: {}", e))?;
         let result = (|| -> Result<(), String> {
-            let enum_fn: FnEnumDisplaySettingsExW = std::mem::transmute(
-                windows::Win32::System::LibraryLoader::GetProcAddress(user32, windows::core::s!("EnumDisplaySettingsExW"))
-                    .ok_or("EnumDisplaySettingsExW not found")?,
-            );
             let change_fn: FnChangeDisplaySettingsExW = std::mem::transmute(
-                windows::Win32::System::LibraryLoader::GetProcAddress(user32, windows::core::s!("ChangeDisplaySettingsExW"))
-                    .ok_or("ChangeDisplaySettingsExW not found")?,
+                windows::Win32::System::LibraryLoader::GetProcAddress(
+                    user32,
+                    windows::core::s!("ChangeDisplaySettingsExW"),
+                )
+                .ok_or("ChangeDisplaySettingsExW not found")?,
             );
 
-            let mut current: DEVMODEW = Default::default();
-            let current_freq = if enum_fn(device_wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut current, 0) != 0 {
-                current.dmDisplayFrequency
-            } else {
-                0
-            };
-
-            // 在目标分辨率的可用模式里挑刷新率：精确指定优先，其次保持当前值，退而求最高
-            let mut best_freq = 0u32;
-            let mut exact_freq = 0u32;
-            let mut requested_found = false;
-            for mode_num in 0..1024u32 {
-                let mut dm: DEVMODEW = Default::default();
-                if enum_fn(device_wide.as_ptr(), mode_num, &mut dm, 0) == 0 {
-                    break;
-                }
-                if dm.dmPelsWidth != width || dm.dmPelsHeight != height {
-                    continue;
-                }
-                let freq = dm.dmDisplayFrequency;
-                if freq > best_freq {
-                    best_freq = freq;
-                }
-                if freq == current_freq {
-                    exact_freq = freq;
-                }
-                if Some(freq) == refresh_rate {
-                    requested_found = true;
+            if test_first {
+                let test = change_fn(
+                    device_wide.as_ptr(),
+                    &mut dm,
+                    std::ptr::null_mut(),
+                    CDS_TEST,
+                    std::ptr::null_mut(),
+                );
+                if test != 0 {
+                    return Err(disp_change_error(test));
                 }
             }
-            if best_freq == 0 {
-                return Err(format!("Display mode {}x{} not supported", width, height));
-            }
-            let target_freq = if let Some(hz) = refresh_rate {
-                if !requested_found {
-                    return Err(format!(
-                        "Refresh rate {} Hz not supported at {}x{}",
-                        hz, width, height
-                    ));
-                }
-                hz
-            } else if exact_freq > 0 {
-                exact_freq
-            } else {
-                best_freq
-            };
 
-            let mut dm: DEVMODEW = DEVMODEW {
-                dmSpecVersion: DM_SPECVERSION,
-                dmFields: DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY,
-                dmPelsWidth: width,
-                dmPelsHeight: height,
-                dmDisplayFrequency: target_freq,
-                ..Default::default()
-            };
-
-            let test = change_fn(device_wide.as_ptr(), &mut dm, std::ptr::null_mut(), CDS_TEST, std::ptr::null_mut());
-            if test != 0 {
-                return Err(disp_change_error(test));
-            }
-
+            let flags = if persist_registry { CDS_UPDATEREGISTRY } else { 0 };
             let applied = change_fn(
                 device_wide.as_ptr(),
                 &mut dm,
                 std::ptr::null_mut(),
-                CDS_UPDATEREGISTRY,
+                flags,
                 std::ptr::null_mut(),
             );
             match applied {
                 0 => Ok(()),
-                // -3 (DISP_CHANGE_NOTUPDATED)：模式已动态生效，仅注册表写入失败，对用户等同成功
-                -3 => Ok(()),
+                // -3 (DISP_CHANGE_NOTUPDATED)：模式已动态生效，仅注册表写入失败
+                -3 => {
+                    eprintln!(
+                        "[resolution] ChangeDisplaySettingsExW returned DISP_CHANGE_NOTUPDATED on {}",
+                        device_name
+                    );
+                    Ok(())
+                }
                 other => Err(disp_change_error(other)),
             }
         })();
@@ -673,17 +879,627 @@ pub(crate) fn set_display_mode_unlocked(
     }
 }
 
-/// 手动显示模式命令：进入颜色写门闩并递增代号，使旧恢复所有权失效
-/// （模式切换可能重置 gamma 曲线）。
+/// 将屏幕回滚到切换前捕获的原始 DEVMODEW（仅动态生效，不写注册表）。
+/// 若带 DM_POSITION 还原被驱动拒绝，自动去掉 DM_POSITION 重试一次，提升多屏回滚成功率。
+fn restore_devmode_win32(device_name: &str, previous: &DEVMODEW) -> Result<(), String> {
+    let with_pos = sanitize_restore_devmode(previous, true);
+    match apply_devmode_win32(device_name, &with_pos, false, false) {
+        Ok(()) => Ok(()),
+        Err(first_err) if (previous.dmFields & DM_POSITION) != 0 => {
+            eprintln!(
+                "[resolution] restore with DM_POSITION failed on {}: {}, retrying without DM_POSITION",
+                device_name, first_err
+            );
+            let without_pos = sanitize_restore_devmode(previous, false);
+            apply_devmode_win32(device_name, &without_pos, false, false)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AppliedDisplaySwitch {
+    previous: DEVMODEW,
+    target: DEVMODEW,
+}
+
+/// 枚举指定显示器支持的安全显示模式，按分辨率去重（同分辨率聚合全部刷新率），
+/// 面积降序排列，并携带当前正在使用的分辨率与刷新率。
 #[tauri::command]
-pub fn set_display_mode(
+pub fn get_display_modes(device_id: Option<String>) -> Result<DisplayModeList, String> {
+    let device_name = resolve_display_device_name(device_id)?;
+    let (current, candidates) = enumerate_raw_display_modes(&device_name)?;
+    Ok(build_display_mode_list(&candidates, current.as_ref()))
+}
+
+/// 仅动态切换指定显示器分辨率（`dwFlags = 0`，绝不写入注册表），返回切换前后的完整 DEVMODEW。
+/// 调用方必须已持颜色写门闩。
+fn switch_display_mode_dynamic_unlocked(
+    device_name: &str,
+    width: u32,
+    height: u32,
+    refresh_rate: Option<u32>,
+) -> Result<AppliedDisplaySwitch, String> {
+    let (current, candidates) = enumerate_raw_display_modes(device_name)?;
+    let target = select_target_devmode(&candidates, current.as_ref(), width, height, refresh_rate)?;
+    apply_devmode_win32(device_name, &target, false, true)?;
+    let previous = current.unwrap_or(target);
+    let prev_summary = CurrentDisplayMode::from_devmode(&previous).label();
+    let target_summary = CurrentDisplayMode::from_devmode(&target).label();
+    crate::debug_recorder::log(
+        "resolution",
+        format!(
+            "动态切换分辨率 device={} {} -> {} bpp={} flags=0x{:x} fixed={}（未写注册表）",
+            device_name,
+            prev_summary,
+            target_summary,
+            target.dmBitsPerPel,
+            target.dmDisplayFlags,
+            target.dmDisplayFixedOutput,
+        ),
+    );
+    Ok(AppliedDisplaySwitch { previous, target })
+}
+
+// ---------- 后端驱动的 15 秒分辨率确认与自动回滚守卫 ----------
+
+#[derive(Clone)]
+struct PendingGuardEntry {
+    token: u64,
+    device_name: String,
+    previous_mode: DEVMODEW,
+    target_mode: DEVMODEW,
+    previous_summary: CurrentDisplayMode,
+    target_summary: CurrentDisplayMode,
+    undo_before: Option<(String, u32, u32, u32)>,
+    persist_on_confirm: bool,
+    deadline: std::time::Instant,
+    timeout_secs: u64,
+}
+
+impl PendingGuardEntry {
+    fn to_public(&self, now: std::time::Instant) -> PendingResolutionConfirmation {
+        PendingResolutionConfirmation {
+            token: self.token,
+            device_id: self.device_name.clone(),
+            previous: self.previous_summary.clone(),
+            target: self.target_summary.clone(),
+            remaining_ms: self.deadline.saturating_duration_since(now).as_millis() as u64,
+            timeout_secs: self.timeout_secs,
+            persist_on_confirm: self.persist_on_confirm,
+        }
+    }
+}
+
+/// 纯逻辑守卫状态机（无 Win32 与线程依赖，供单元测试直接驱动）。
+struct ResolutionGuardCore {
+    pending: Option<PendingGuardEntry>,
+    next_token: u64,
+}
+
+enum ArmOutcome {
+    /// 已挂接新的待确认切换；若此前在另一块屏上有未确认切换，一并返回以便立刻回滚。
+    Armed {
+        confirmation: PendingResolutionConfirmation,
+        displaced: Option<PendingGuardEntry>,
+    },
+    /// 用户在确认前手动切回了原已确认模式，清除待确认状态。
+    ReturnedToConfirmed,
+}
+
+impl ResolutionGuardCore {
+    const fn new() -> Self {
+        Self {
+            pending: None,
+            next_token: 1,
+        }
+    }
+
+    fn alloc_token(&mut self) -> u64 {
+        let token = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        token
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn arm(
+        &mut self,
+        now: std::time::Instant,
+        device_name: String,
+        previous_mode: DEVMODEW,
+        target_mode: DEVMODEW,
+        undo_before: Option<(String, u32, u32, u32)>,
+        persist_on_confirm: bool,
+        timeout: std::time::Duration,
+    ) -> ArmOutcome {
+        let target_summary = CurrentDisplayMode::from_devmode(&target_mode);
+        let timeout_secs = timeout.as_secs().max(1);
+
+        if let Some(existing) = self.pending.take() {
+            if existing.device_name == device_name {
+                // 在未确认期间手动切回了最初已确认的模式：无需再弹确认框
+                if target_summary == existing.previous_summary {
+                    return ArmOutcome::ReturnedToConfirmed;
+                }
+                // 连续切换（A -> B -> C）：回滚基线必须始终保留最初已确认的 A 与原始 undo 快照
+                let token = self.alloc_token();
+                let entry = PendingGuardEntry {
+                    token,
+                    device_name,
+                    previous_mode: existing.previous_mode,
+                    target_mode,
+                    previous_summary: existing.previous_summary,
+                    target_summary,
+                    undo_before: existing.undo_before,
+                    persist_on_confirm: existing.persist_on_confirm || persist_on_confirm,
+                    deadline: now + timeout,
+                    timeout_secs,
+                };
+                let confirmation = entry.to_public(now);
+                self.pending = Some(entry);
+                return ArmOutcome::Armed {
+                    confirmation,
+                    displaced: None,
+                };
+            }
+            // 另一块屏上还挂着未确认切换：先顶出由调用方立即回滚，绝不遗留无人看管的临时模式
+            let token = self.alloc_token();
+            let entry = PendingGuardEntry {
+                token,
+                device_name,
+                previous_mode,
+                target_mode,
+                previous_summary: CurrentDisplayMode::from_devmode(&previous_mode),
+                target_summary,
+                undo_before,
+                persist_on_confirm,
+                deadline: now + timeout,
+                timeout_secs,
+            };
+            let confirmation = entry.to_public(now);
+            self.pending = Some(entry);
+            return ArmOutcome::Armed {
+                confirmation,
+                displaced: Some(existing),
+            };
+        }
+
+        let token = self.alloc_token();
+        let entry = PendingGuardEntry {
+            token,
+            device_name,
+            previous_mode,
+            target_mode,
+            previous_summary: CurrentDisplayMode::from_devmode(&previous_mode),
+            target_summary,
+            undo_before,
+            persist_on_confirm,
+            deadline: now + timeout,
+            timeout_secs,
+        };
+        let confirmation = entry.to_public(now);
+        self.pending = Some(entry);
+        ArmOutcome::Armed {
+            confirmation,
+            displaced: None,
+        }
+    }
+
+    fn take_matching(&mut self, token: u64) -> Option<PendingGuardEntry> {
+        let matches = self
+            .pending
+            .as_ref()
+            .is_some_and(|e| token == 0 || e.token == token);
+        if matches {
+            self.pending.take()
+        } else {
+            None
+        }
+    }
+
+    fn take_for_device(&mut self, device_name: &str) -> Option<PendingGuardEntry> {
+        let matches = self
+            .pending
+            .as_ref()
+            .is_some_and(|e| e.device_name == device_name);
+        if matches {
+            self.pending.take()
+        } else {
+            None
+        }
+    }
+
+    fn take_if_expired(&mut self, now: std::time::Instant) -> Option<PendingGuardEntry> {
+        let expired = self.pending.as_ref().is_some_and(|e| now >= e.deadline);
+        if expired {
+            self.pending.take()
+        } else {
+            None
+        }
+    }
+
+    fn next_deadline(&self) -> Option<std::time::Instant> {
+        self.pending.as_ref().map(|e| e.deadline)
+    }
+
+    fn snapshot(&self, now: std::time::Instant) -> Option<PendingResolutionConfirmation> {
+        self.pending.as_ref().map(|e| e.to_public(now))
+    }
+}
+
+struct ResolutionGuardRuntime {
+    core: ResolutionGuardCore,
+    app_handle: Option<tauri::AppHandle>,
+    worker_started: bool,
+    shutting_down: bool,
+}
+
+impl ResolutionGuardRuntime {
+    const fn new() -> Self {
+        Self {
+            core: ResolutionGuardCore::new(),
+            app_handle: None,
+            worker_started: false,
+            shutting_down: false,
+        }
+    }
+}
+
+static RESOLUTION_GUARD_MTX: std::sync::Mutex<ResolutionGuardRuntime> =
+    std::sync::Mutex::new(ResolutionGuardRuntime::new());
+static RESOLUTION_GUARD_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+fn emit_resolution_confirm_event(app: Option<&tauri::AppHandle>, event: &ResolutionConfirmationEvent) {
+    if let Some(handle) = app {
+        if let Err(err) = handle.emit(RESOLUTION_CONFIRM_EVENT, event) {
+            eprintln!("[resolution-guard] emit failed: {err}");
+        }
+    }
+}
+
+fn ensure_guard_worker_locked(guard: &mut ResolutionGuardRuntime) {
+    if guard.worker_started || guard.shutting_down {
+        return;
+    }
+    guard.worker_started = true;
+    if let Err(err) = std::thread::Builder::new()
+        .name("resolution-guard".into())
+        .spawn(resolution_guard_watchdog_loop)
+    {
+        guard.worker_started = false;
+        eprintln!("[resolution-guard] failed to spawn watchdog thread: {err}");
+    }
+}
+
+/// 独立于前端/WebView 的后端看门狗线程：即使画面花屏或 WebView 卡死，
+/// 15 秒未确认仍会强制恢复原 DEVMODEW。
+fn resolution_guard_watchdog_loop() {
+    loop {
+        let expired_action: Option<(PendingGuardEntry, Option<tauri::AppHandle>)> = {
+            let mut guard = RESOLUTION_GUARD_MTX
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            loop {
+                if guard.shutting_down {
+                    return;
+                }
+                let now = std::time::Instant::now();
+                if let Some(entry) = guard.core.take_if_expired(now) {
+                    break Some((entry, guard.app_handle.clone()));
+                }
+                match guard.core.next_deadline() {
+                    Some(deadline) => {
+                        let wait = deadline.saturating_duration_since(now);
+                        let (next_guard, _) = RESOLUTION_GUARD_CV
+                            .wait_timeout(guard, wait)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next_guard;
+                    }
+                    None => {
+                        guard = RESOLUTION_GUARD_CV
+                            .wait(guard)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+            }
+        };
+
+        if let Some((entry, app_handle)) = expired_action {
+            let _latch = crate::nvidia::begin_external_write();
+            match restore_devmode_win32(&entry.device_name, &entry.previous_mode) {
+                Ok(()) => {
+                    *RESOLUTION_UNDO.lock().unwrap() = entry.undo_before;
+                    let msg = format!(
+                        "确认超时（{}s），已自动还原 {} 分辨率：{} -> {}",
+                        entry.timeout_secs,
+                        entry.device_name,
+                        entry.target_summary.label(),
+                        entry.previous_summary.label()
+                    );
+                    eprintln!("[resolution-guard] {msg}");
+                    crate::debug_recorder::log("resolution", msg);
+                    emit_resolution_confirm_event(
+                        app_handle.as_ref(),
+                        &ResolutionConfirmationEvent::RevertedTimeout {
+                            token: entry.token,
+                            device_id: entry.device_name,
+                            previous: entry.previous_summary,
+                        },
+                    );
+                }
+                Err(err) => {
+                    let msg = format!(
+                        "确认超时自动还原 {} ({}) 失败：{err}",
+                        entry.device_name,
+                        entry.previous_summary.label()
+                    );
+                    eprintln!("[resolution-guard] {msg}");
+                    crate::debug_recorder::log("resolution", msg);
+                    emit_resolution_confirm_event(
+                        app_handle.as_ref(),
+                        &ResolutionConfirmationEvent::Cleared,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// 应用 setup 阶段注册 AppHandle 并拉起分辨率自动回滚看门狗线程。
+pub fn init_resolution_guard(app: &tauri::AppHandle) {
+    let mut guard = RESOLUTION_GUARD_MTX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.app_handle = Some(app.clone());
+    guard.shutting_down = false;
+    ensure_guard_worker_locked(&mut guard);
+}
+
+/// 应用退出前清理：停看门狗线程；若仍有未确认的临时分辨率切换，立即还原为原模式。
+pub fn shutdown_resolution_guard() {
+    let pending = {
+        let mut guard = RESOLUTION_GUARD_MTX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.shutting_down = true;
+        let entry = guard.core.pending.take();
+        RESOLUTION_GUARD_CV.notify_all();
+        entry
+    };
+
+    if let Some(entry) = pending {
+        eprintln!(
+            "[resolution-guard] app exiting with unconfirmed switch on {}, reverting to {}",
+            entry.device_name,
+            entry.previous_summary.label()
+        );
+        if let Err(err) = restore_devmode_win32(&entry.device_name, &entry.previous_mode) {
+            eprintln!("[resolution-guard] revert on exit failed: {err}");
+        }
+    }
+}
+
+fn arm_resolution_guard(
+    app: Option<&tauri::AppHandle>,
+    device_name: String,
+    sw: AppliedDisplaySwitch,
+    undo_before: Option<(String, u32, u32, u32)>,
+    persist_on_confirm: bool,
+) -> Option<PendingResolutionConfirmation> {
+    let (outcome, handle) = {
+        let mut guard = RESOLUTION_GUARD_MTX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = app {
+            if guard.app_handle.is_none() {
+                guard.app_handle = Some(h.clone());
+            }
+        }
+        ensure_guard_worker_locked(&mut guard);
+        let outcome = guard.core.arm(
+            std::time::Instant::now(),
+            device_name,
+            sw.previous,
+            sw.target,
+            undo_before,
+            persist_on_confirm,
+            std::time::Duration::from_secs(RESOLUTION_CONFIRM_TIMEOUT_SECS),
+        );
+        RESOLUTION_GUARD_CV.notify_all();
+        (outcome, app.cloned().or_else(|| guard.app_handle.clone()))
+    };
+
+    match outcome {
+        ArmOutcome::Armed {
+            confirmation,
+            displaced,
+        } => {
+            if let Some(old) = displaced {
+                eprintln!(
+                    "[resolution-guard] reverting displaced unconfirmed mode on {} -> {}",
+                    old.device_name,
+                    old.previous_summary.label()
+                );
+                if let Err(err) = restore_devmode_win32(&old.device_name, &old.previous_mode) {
+                    eprintln!("[resolution-guard] displaced revert failed: {err}");
+                }
+            }
+            emit_resolution_confirm_event(
+                handle.as_ref(),
+                &ResolutionConfirmationEvent::Pending {
+                    confirmation: confirmation.clone(),
+                },
+            );
+            Some(confirmation)
+        }
+        ArmOutcome::ReturnedToConfirmed => {
+            emit_resolution_confirm_event(handle.as_ref(), &ResolutionConfirmationEvent::Cleared);
+            None
+        }
+    }
+}
+
+fn clear_pending_guard_for_device(device_name: &str) {
+    let (cleared, handle) = {
+        let mut guard = RESOLUTION_GUARD_MTX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cleared = guard.core.take_for_device(device_name).is_some();
+        if cleared {
+            RESOLUTION_GUARD_CV.notify_all();
+        }
+        (cleared, guard.app_handle.clone())
+    };
+    if cleared {
+        emit_resolution_confirm_event(handle.as_ref(), &ResolutionConfirmationEvent::Cleared);
+    }
+}
+
+/// 查询当前待确认的分辨率切换（前端挂载后补同步，避免错过初始 emit）。
+#[tauri::command]
+pub fn get_pending_resolution_confirmation() -> Option<PendingResolutionConfirmation> {
+    let guard = RESOLUTION_GUARD_MTX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.core.snapshot(std::time::Instant::now())
+}
+
+/// 用户明确点击「保留当前设置」：取消 15 秒自动回滚，并在手动切分辨率路径下将已确认模式写入注册表。
+#[tauri::command]
+pub async fn confirm_resolution_change(
+    app: tauri::AppHandle,
+    token: u64,
+) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _latch = crate::nvidia::begin_external_write();
+        let entry = {
+            let mut guard = RESOLUTION_GUARD_MTX
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = guard.core.take_matching(token);
+            if entry.is_some() {
+                RESOLUTION_GUARD_CV.notify_all();
+            }
+            entry
+        };
+        let Some(entry) = entry else {
+            return Ok(false);
+        };
+
+        if entry.persist_on_confirm {
+            if let Err(err) = apply_devmode_win32(&entry.device_name, &entry.target_mode, true, false) {
+                // 模式本身已动态生效且用户已确认，先通知前端关闭倒计时弹窗再回报落盘失败
+                emit_resolution_confirm_event(Some(&app), &ResolutionConfirmationEvent::Cleared);
+                return Err(err);
+            }
+        }
+
+        let msg = format!(
+            "用户确认保留 {} 分辨率 {}（persist={}）",
+            entry.device_name,
+            entry.target_summary.label(),
+            entry.persist_on_confirm
+        );
+        eprintln!("[resolution-guard] {msg}");
+        crate::debug_recorder::log("resolution", msg);
+
+        emit_resolution_confirm_event(
+            Some(&app),
+            &ResolutionConfirmationEvent::Confirmed {
+                token: entry.token,
+                device_id: entry.device_name,
+                target: entry.target_summary,
+                persisted: entry.persist_on_confirm,
+            },
+        );
+        Ok(true)
+    })
+    .await
+    .map_err(|e| format!("Confirm resolution task failed: {e}"))?
+}
+
+/// 用户点击「立即还原」或按 Esc：取消倒计时并立刻恢复切换前的原始 DEVMODEW。
+#[tauri::command]
+pub async fn revert_resolution_change(
+    app: tauri::AppHandle,
+    token: u64,
+) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _latch = crate::nvidia::begin_external_write();
+        let entry = {
+            let mut guard = RESOLUTION_GUARD_MTX
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = guard.core.take_matching(token);
+            if entry.is_some() {
+                RESOLUTION_GUARD_CV.notify_all();
+            }
+            entry
+        };
+        let Some(entry) = entry else {
+            return Ok(false);
+        };
+
+        if let Err(err) = restore_devmode_win32(&entry.device_name, &entry.previous_mode) {
+            // 还原失败时将条目放回守卫（若期间无新切换），允许用户重试或由看门狗兜底
+            let mut guard = RESOLUTION_GUARD_MTX
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.core.pending.is_none() {
+                guard.core.pending = Some(entry);
+                RESOLUTION_GUARD_CV.notify_all();
+            }
+            return Err(err);
+        }
+        *RESOLUTION_UNDO.lock().unwrap() = entry.undo_before;
+
+        let msg = format!(
+            "用户手动还原 {} 分辨率：{} -> {}",
+            entry.device_name,
+            entry.target_summary.label(),
+            entry.previous_summary.label()
+        );
+        eprintln!("[resolution-guard] {msg}");
+        crate::debug_recorder::log("resolution", msg);
+
+        emit_resolution_confirm_event(
+            Some(&app),
+            &ResolutionConfirmationEvent::RevertedManual {
+                token: entry.token,
+                device_id: entry.device_name,
+                previous: entry.previous_summary,
+            },
+        );
+        Ok(true)
+    })
+    .await
+    .map_err(|e| format!("Revert resolution task failed: {e}"))?
+}
+
+/// 手动显示模式命令：异步后台线程执行，进入颜色写门闩并走两段式动态切换 + 15 秒自动回滚保护。
+#[tauri::command]
+pub async fn set_display_mode(
+    app: tauri::AppHandle,
     device_id: Option<String>,
     width: u32,
     height: u32,
     refresh_rate: Option<u32>,
-) -> Result<(), String> {
-    let _latch = crate::nvidia::begin_external_write();
-    set_display_mode_unlocked(device_id, width, height, refresh_rate)
+) -> Result<Option<PendingResolutionConfirmation>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _latch = crate::nvidia::begin_external_write();
+        let device_name = resolve_display_device_name(device_id)?;
+        let undo_before = RESOLUTION_UNDO.lock().unwrap().clone();
+        let sw = switch_display_mode_dynamic_unlocked(&device_name, width, height, refresh_rate)?;
+        Ok(arm_resolution_guard(
+            Some(&app),
+            device_name,
+            sw,
+            undo_before,
+            true,
+        ))
+    })
+    .await
+    .map_err(|e| format!("Set display mode task failed: {e}"))?
 }
 
 /// 全局唯一的「分辨率还原点」：本应用把某台显示器从原始模式切走时记录
@@ -880,21 +1696,13 @@ fn apply_preset_resolution_core(
 }
 
 /// 方案应用路径的分辨率落地（前端加载方案与后端托盘/快捷键/进程监听共用），
-/// 返回结构化结果供调用方区分「部分成功（跳过）」与「真实失败」。
-///
-/// - `Some("宽x高[@Hz]")`：格式非法 → `SkippedInvalid`；与当前模式相同 →
-///   `Unchanged`；显示器不支持 → `SkippedUnsupported`（保留当前模式与既有
-///   还原点；明确指定的刷新率不被支持时同样跳过，不擅自降级）；需要切换时
-///   走还原点事务，首次真正切换成功才提交还原点 → `Applied`。
-/// - `None`：方案不调节分辨率，但若还原点属于该显示器且当前模式已被改走，
-///   则还原并清除 → `Restored`——托盘从 4:3 方案切回旧方案时分辨率跟着回去。
-///
-/// 设备不存在、模式枚举失败、驱动实际拒绝切换仍返回 `Err`；`Err` 不应阻断
-/// 方案里其余配色参数的应用，由调用方决定容错策略。
-pub fn apply_preset_resolution_state(
+/// 统一走动态切换（`dwFlags = 0`，绝不直接写注册表），并按策略决定是否启动 15 秒确认守卫。
+pub(crate) fn apply_preset_resolution_state_with_guard(
+    app: Option<&tauri::AppHandle>,
     device_id: Option<String>,
     resolution: Option<&str>,
-) -> Result<PresetResolutionResult, String> {
+    guard_policy: ResolutionGuardPolicy,
+) -> Result<(PresetResolutionResult, Option<PendingResolutionConfirmation>), String> {
     let device_name = resolve_display_device_name(device_id)?;
     let target = match resolution {
         None => None,
@@ -902,44 +1710,106 @@ pub fn apply_preset_resolution_state(
             Some(t) => Some(t),
             None => {
                 eprintln!("[apply] invalid resolution in config: '{}'", s);
-                return Ok(PresetResolutionResult::SkippedInvalid {
-                    requested: s.to_string(),
-                });
+                return Ok((
+                    PresetResolutionResult::SkippedInvalid {
+                        requested: s.to_string(),
+                    },
+                    None,
+                ));
             }
         },
     };
 
     let modes = get_display_modes(Some(device_name.clone()))?;
-    apply_preset_resolution_core(&device_name, &modes, target, &mut |w, h, hz| {
-        set_display_mode_unlocked(Some(device_name.clone()), w, h, hz)
-    })
+    let undo_before = RESOLUTION_UNDO.lock().unwrap().clone();
+    let mut applied_switch: Option<AppliedDisplaySwitch> = None;
+    let result = apply_preset_resolution_core(&device_name, &modes, target, &mut |w, h, hz| {
+        let sw = switch_display_mode_dynamic_unlocked(&device_name, w, h, hz)?;
+        applied_switch = Some(sw);
+        Ok(())
+    })?;
+
+    let confirmation = match (&result, applied_switch, guard_policy) {
+        (
+            PresetResolutionResult::Applied,
+            Some(sw),
+            ResolutionGuardPolicy::Confirm { persist_on_confirm },
+        ) => arm_resolution_guard(app, device_name, sw, undo_before, persist_on_confirm),
+        (PresetResolutionResult::Applied | PresetResolutionResult::Restored, _, _) => {
+            clear_pending_guard_for_device(&device_name);
+            None
+        }
+        _ => None,
+    };
+
+    Ok((result, confirmation))
 }
 
-/// Tauri 命令：方案加载的兼容分辨率入口。与 apply_config_resolution 共用同一份
-/// 还原点事务；区别仅在于不兼容的目标模式以 skipped_unsupported 结构化回报
-/// 而不是 Err，前端据此提示「颜色已应用、分辨率已保留」的部分成功。
-/// 前端手动调用属于外部写入：持颜色写门闩并递增代号（方案应用路径由
-/// apply_color_config_from 持闩调用 apply_preset_resolution_state，不经此处）。
+/// 后台方案应用路径的分辨率落地（托盘/快捷键/进程监听/启动恢复共用）：
+/// 动态生效不写注册表，避免异常分辨率持久化锁死系统。
+pub fn apply_preset_resolution_state(
+    device_id: Option<String>,
+    resolution: Option<&str>,
+) -> Result<PresetResolutionResult, String> {
+    let (result, _) = apply_preset_resolution_state_with_guard(
+        None,
+        device_id,
+        resolution,
+        ResolutionGuardPolicy::None,
+    )?;
+    Ok(result)
+}
+
+/// Tauri 命令：方案加载的兼容分辨率入口（异步后台线程执行）。
+/// 动态切换并挂接 15 秒自动回滚确认守卫（不写注册表）。
 #[tauri::command]
-pub fn apply_preset_resolution(
+pub async fn apply_preset_resolution(
+    app: tauri::AppHandle,
     device_id: Option<String>,
     resolution: Option<String>,
 ) -> Result<PresetResolutionResult, String> {
-    let _latch = crate::nvidia::begin_external_write();
-    apply_preset_resolution_state(device_id, resolution.as_deref())
+    tauri::async_runtime::spawn_blocking(move || {
+        let _latch = crate::nvidia::begin_external_write();
+        let (result, _) = apply_preset_resolution_state_with_guard(
+            Some(&app),
+            device_id,
+            resolution.as_deref(),
+            ResolutionGuardPolicy::Confirm {
+                persist_on_confirm: false,
+            },
+        )?;
+        Ok(result)
+    })
+    .await
+    .map_err(|e| format!("Preset resolution task failed: {e}"))?
 }
 
-/// Tauri 命令：旧版方案分辨率入口（严格报错语义保持不变）。与新入口共用同一
-/// 份还原点事务；不支持的目标模式仍按原有错误文案返回 Err，既有调用方的
-/// 错误提示不回退。
+/// Tauri 命令：手动分辨率/刷新率切换入口（异步后台线程执行）。
+/// 切换先动态生效并挂接 15 秒自动回滚保护，用户确认保留后才持久化写入注册表。
 #[tauri::command]
-pub fn apply_config_resolution(device_id: Option<String>, resolution: Option<String>) -> Result<(), String> {
-    let _latch = crate::nvidia::begin_external_write();
-    match apply_preset_resolution_state(device_id, resolution.as_deref())? {
-        // 旧行为保持：格式非法按忽略处理（已在状态函数里留痕）
-        PresetResolutionResult::SkippedUnsupported { reason, .. } => Err(reason),
-        _ => Ok(()),
-    }
+pub async fn apply_config_resolution(
+    app: tauri::AppHandle,
+    device_id: Option<String>,
+    resolution: Option<String>,
+) -> Result<Option<PendingResolutionConfirmation>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _latch = crate::nvidia::begin_external_write();
+        let (result, confirmation) = apply_preset_resolution_state_with_guard(
+            Some(&app),
+            device_id,
+            resolution.as_deref(),
+            ResolutionGuardPolicy::Confirm {
+                persist_on_confirm: true,
+            },
+        )?;
+        match result {
+            // 旧行为保持：格式非法按忽略处理（已在状态函数里留痕）
+            PresetResolutionResult::SkippedUnsupported { reason, .. } => Err(reason),
+            _ => Ok(confirmation),
+        }
+    })
+    .await
+    .map_err(|e| format!("Config resolution task failed: {e}"))?
 }
 
 /// 方案分辨率兼容策略的纯逻辑回归测试（不接触模式切换 API）
@@ -1281,6 +2151,258 @@ mod display_mode_tests {
         assert_eq!(parse_resolution("axb"), None);
         assert_eq!(parse_resolution("1024x768@0"), None);
     }
+
+    fn make_mode(
+        w: u32,
+        h: u32,
+        hz: u32,
+        bpp: u32,
+        flags: u32,
+        fixed: u32,
+        orient: u32,
+    ) -> DEVMODEW {
+        let mut dm_fields = DM_DISPLAYORIENTATION
+            | DM_BITSPERPEL
+            | DM_PELSWIDTH
+            | DM_PELSHEIGHT
+            | DM_DISPLAYFLAGS
+            | DM_DISPLAYFREQUENCY;
+        if fixed != DMDFO_DEFAULT {
+            dm_fields |= DM_DISPLAYFIXEDOUTPUT;
+        }
+        DEVMODEW {
+            dmSpecVersion: 0x0401,
+            dmDriverVersion: 0x0401,
+            dmFields: dm_fields,
+            dmDisplayOrientation: orient,
+            dmDisplayFixedOutput: fixed,
+            dmBitsPerPel: bpp,
+            dmPelsWidth: w,
+            dmPelsHeight: h,
+            dmDisplayFlags: flags,
+            dmDisplayFrequency: hz,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn devmodew_matches_win32_sdk_layout() {
+        assert_eq!(std::mem::size_of::<DEVMODEW>(), 220);
+        assert_eq!(std::mem::offset_of!(DEVMODEW, dmFields), 72);
+        assert_eq!(std::mem::offset_of!(DEVMODEW, dmPosition), 76);
+        assert_eq!(std::mem::offset_of!(DEVMODEW, dmDisplayOrientation), 84);
+        assert_eq!(std::mem::offset_of!(DEVMODEW, dmDisplayFixedOutput), 88);
+        assert_eq!(std::mem::offset_of!(DEVMODEW, dmBitsPerPel), 168);
+        assert_eq!(std::mem::offset_of!(DEVMODEW, dmPelsWidth), 172);
+        assert_eq!(std::mem::offset_of!(DEVMODEW, dmPelsHeight), 176);
+        assert_eq!(std::mem::offset_of!(DEVMODEW, dmDisplayFlags), 180);
+        assert_eq!(std::mem::offset_of!(DEVMODEW, dmDisplayFrequency), 184);
+    }
+
+    #[test]
+    fn mode_filter_excludes_interlaced_grayscale_low_bpp_and_wrong_orientation() {
+        let current = make_mode(2560, 1440, 240, 32, 0, 0, 0);
+        let candidates = vec![
+            make_mode(2560, 1440, 240, 32, 0, 0, 0),
+            // 隔行扫描（AMD/HDMI 常见花屏诱因）必须被过滤
+            make_mode(1920, 1080, 60, 32, DM_INTERLACED, 0, 0),
+            make_mode(1920, 1080, 30, 32, DM_INTERLACED, 0, 0),
+            // 灰度标志必须被过滤
+            make_mode(1920, 1080, 60, 32, DM_GRAYSCALE, 0, 0),
+            // 8/16-bit 低色深兼容模式必须被过滤
+            make_mode(1920, 1080, 144, 16, 0, 0, 0),
+            make_mode(1280, 960, 240, 8, 0, 0, 0),
+            // 竖屏旋转方向不一致必须被过滤
+            make_mode(1080, 1920, 144, 32, 0, 0, 1),
+            // 合法 32-bit 逐行模式（含不同 fixed output 去重）
+            make_mode(1920, 1080, 144, 32, 0, 0, 0),
+            make_mode(1920, 1080, 144, 32, 0, 1, 0),
+            make_mode(1920, 1080, 120, 32, 0, 2, 0),
+        ];
+
+        let list = build_display_mode_list(&candidates, Some(&current));
+        assert_eq!(list.modes.len(), 2);
+        assert_eq!(list.modes[0].width, 2560);
+        assert_eq!(list.modes[0].height, 1440);
+        assert_eq!(list.modes[0].refresh_rates, vec![240]);
+        assert!(list.modes[0].is_current);
+        assert_eq!(list.modes[1].width, 1920);
+        assert_eq!(list.modes[1].height, 1080);
+        assert_eq!(list.modes[1].refresh_rates, vec![144, 120]);
+    }
+
+    #[test]
+    fn refresh_rate_selection_never_blindly_jumps_above_current() {
+        // 精确命中当前刷新率
+        assert_eq!(
+            select_target_refresh_rate(&[240, 144, 60], 144, None, 1280, 960).unwrap(),
+            144
+        );
+        // 目标不含当前 144Hz：取 <=144 的最高值 120Hz，不跳升到 240Hz
+        assert_eq!(
+            select_target_refresh_rate(&[240, 120, 60], 144, None, 1280, 960).unwrap(),
+            120
+        );
+        // 目标不含当前 60Hz（仅 59Hz/144Hz）：取 59Hz，不跳升到 144Hz
+        assert_eq!(
+            select_target_refresh_rate(&[144, 75, 59], 60, None, 1920, 1080).unwrap(),
+            59
+        );
+        // 全部高于当前 59Hz（如 [144, 60]）：取最接近的 60Hz，不跳到 144Hz
+        assert_eq!(
+            select_target_refresh_rate(&[144, 60], 59, None, 1920, 1080).unwrap(),
+            60
+        );
+        // 显式指定 @Hz 必须精确匹配
+        assert_eq!(
+            select_target_refresh_rate(&[240, 144, 60], 60, Some(240), 1920, 1080).unwrap(),
+            240
+        );
+        assert!(select_target_refresh_rate(&[144, 60], 60, Some(240), 1920, 1080).is_err());
+    }
+
+    #[test]
+    fn select_target_devmode_reuses_driver_fields_prefers_fixed_output_and_sanitizes() {
+        let mut current = make_mode(2560, 1440, 240, 32, 0, 1, 0);
+        current.dmFields |= DM_POSITION;
+        current.dmPosition = windows::Win32::Foundation::POINTL { x: 1920, y: 0 };
+
+        let mut stretch_mode = make_mode(1280, 960, 240, 32, 0, 1, 0);
+        stretch_mode.dmDriverExtra = 64; // 模拟异常驱动返回非零 extra
+        stretch_mode.dmFields |= DM_POSITION;
+        let default_mode = make_mode(1280, 960, 240, 32, 0, 0, 0);
+        let interlaced_mode = make_mode(1280, 960, 240, 32, DM_INTERLACED, 1, 0);
+
+        let chosen = select_target_devmode(
+            &[interlaced_mode, default_mode, stretch_mode],
+            Some(&current),
+            1280,
+            960,
+            None,
+        )
+        .expect("should pick matching progressive stretch mode");
+
+        assert_eq!(chosen.dmPelsWidth, 1280);
+        assert_eq!(chosen.dmPelsHeight, 960);
+        assert_eq!(chosen.dmDisplayFrequency, 240);
+        assert_eq!(chosen.dmBitsPerPel, 32);
+        assert_eq!(chosen.dmDisplayFlags, 0);
+        assert_eq!(chosen.dmDisplayFixedOutput, 1);
+        assert_eq!(chosen.dmSpecVersion, 0x0401);
+        assert_eq!(chosen.dmSize, 220);
+        assert_eq!(chosen.dmDriverExtra, 0, "必须清零 dmDriverExtra 防止越界读取");
+        assert_eq!(chosen.dmFields & DM_POSITION, 0, "不得携带 DM_POSITION 破坏多屏坐标");
+        assert_ne!(chosen.dmFields & DM_BITSPERPEL, 0);
+        assert_ne!(chosen.dmFields & DM_DISPLAYFLAGS, 0);
+    }
+
+    #[test]
+    fn resolution_guard_core_timeout_confirm_chained_and_displace() {
+        let mut guard = ResolutionGuardCore::new();
+        let t0 = std::time::Instant::now();
+        let timeout = std::time::Duration::from_secs(15);
+
+        let mode_a = make_mode(2560, 1440, 240, 32, 0, 0, 0);
+        let mode_b = make_mode(1920, 1080, 240, 32, 0, 0, 0);
+        let mode_c = make_mode(1280, 960, 240, 32, 0, 0, 0);
+
+        // 1. 首次切换 A -> B：挂接守卫
+        let token1 = match guard.arm(
+            t0,
+            "\\\\.\\DISPLAY1".into(),
+            mode_a,
+            mode_b,
+            None,
+            true,
+            timeout,
+        ) {
+            ArmOutcome::Armed {
+                confirmation,
+                displaced,
+            } => {
+                assert!(displaced.is_none());
+                assert_eq!(confirmation.previous, CurrentDisplayMode::from_devmode(&mode_a));
+                assert_eq!(confirmation.target, CurrentDisplayMode::from_devmode(&mode_b));
+                assert!(confirmation.persist_on_confirm);
+                confirmation.token
+            }
+            ArmOutcome::ReturnedToConfirmed => panic!("expected Armed"),
+        };
+
+        // 未到超时时刻不触发自动回滚
+        assert!(guard.take_if_expired(t0 + std::time::Duration::from_secs(14)).is_none());
+        // 过期 token 不能误消掉当前守卫
+        assert!(guard.take_matching(token1 + 99).is_none());
+
+        // 2. 未确认时继续切 B -> C：回滚基线必须仍为 A（而非未确认的 B），并重置超时
+        let t1 = t0 + std::time::Duration::from_secs(5);
+        let token2 = match guard.arm(
+            t1,
+            "\\\\.\\DISPLAY1".into(),
+            mode_b,
+            mode_c,
+            Some(("\\\\.\\DISPLAY1".into(), 2560, 1440, 240)),
+            false,
+            timeout,
+        ) {
+            ArmOutcome::Armed {
+                confirmation,
+                displaced,
+            } => {
+                assert!(displaced.is_none());
+                assert_ne!(confirmation.token, token1);
+                assert_eq!(
+                    confirmation.previous,
+                    CurrentDisplayMode::from_devmode(&mode_a),
+                    "连续未确认切换必须保留最初已确认的 A 作为回滚基线"
+                );
+                assert_eq!(confirmation.target, CurrentDisplayMode::from_devmode(&mode_c));
+                assert!(confirmation.persist_on_confirm);
+                confirmation.token
+            }
+            ArmOutcome::ReturnedToConfirmed => panic!("expected Armed"),
+        };
+
+        // 旧 token1 已失效
+        assert!(guard.take_matching(token1).is_none());
+        // t1 + 15s 到期后自动取出并还原到 A 与原始 undo_before (None)
+        let expired = guard
+            .take_if_expired(t1 + timeout)
+            .expect("should expire at t1 + 15s");
+        assert_eq!(expired.token, token2);
+        assert_eq!(expired.previous_summary, CurrentDisplayMode::from_devmode(&mode_a));
+        assert_eq!(expired.undo_before, None);
+        assert!(guard.snapshot(t1 + timeout).is_none());
+
+        // 3. 在未确认期间手动切回原模式 A -> 自动清除守卫
+        assert!(matches!(
+            guard.arm(t1, "\\\\.\\DISPLAY1".into(), mode_a, mode_b, None, true, timeout),
+            ArmOutcome::Armed { .. }
+        ));
+        assert!(matches!(
+            guard.arm(t1, "\\\\.\\DISPLAY1".into(), mode_b, mode_a, None, true, timeout),
+            ArmOutcome::ReturnedToConfirmed
+        ));
+        assert!(guard.snapshot(t1).is_none());
+
+        // 4. 在另一块显示器切换时，顶出第一块屏的未确认条目以便立即回滚
+        assert!(matches!(
+            guard.arm(t1, "\\\\.\\DISPLAY1".into(), mode_a, mode_b, None, true, timeout),
+            ArmOutcome::Armed { .. }
+        ));
+        match guard.arm(t1, "\\\\.\\DISPLAY2".into(), mode_a, mode_c, None, true, timeout) {
+            ArmOutcome::Armed {
+                confirmation,
+                displaced,
+            } => {
+                assert_eq!(confirmation.device_id, "\\\\.\\DISPLAY2");
+                let old = displaced.expect("DISPLAY1 pending entry should be displaced");
+                assert_eq!(old.device_name, "\\\\.\\DISPLAY1");
+                assert_eq!(old.previous_summary, CurrentDisplayMode::from_devmode(&mode_a));
+            }
+            ArmOutcome::ReturnedToConfirmed => panic!("expected Armed"),
+        }
+    }
 }
 
 #[tauri::command]
@@ -1583,16 +2705,116 @@ fn profile_association_with_fallback(
     Ok(ProfileAssociation { per_user, name })
 }
 
+/// WCS device-default ICC subtypes in preference order:
+/// - `CPST_STANDARD_DISPLAY_COLOR_MODE` (Windows 10 1709+ / Win11 24H2) reads
+///   and writes the display's standard `ICMProfile` association even when ACM
+///   (WCG) or HDR is active, where legacy `CPST_NONE` queries return
+///   `ERROR_FILE_NOT_FOUND` and writes under HDR target `ICMProfileAC`.
+/// - `CPST_NONE` remains as a fallback for older Windows builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisplayProfileSubtype {
+    StandardDisplayColorMode,
+    None,
+}
+
+impl DisplayProfileSubtype {
+    fn label(self) -> &'static str {
+        match self {
+            Self::StandardDisplayColorMode => "CPST_STANDARD_DISPLAY_COLOR_MODE",
+            Self::None => "CPST_NONE",
+        }
+    }
+
+    fn to_win32(self) -> windows::Win32::UI::ColorSystem::COLORPROFILESUBTYPE {
+        use windows::Win32::UI::ColorSystem::{CPST_NONE, CPST_STANDARD_DISPLAY_COLOR_MODE};
+        match self {
+            Self::StandardDisplayColorMode => CPST_STANDARD_DISPLAY_COLOR_MODE,
+            Self::None => CPST_NONE,
+        }
+    }
+}
+
+fn try_display_profile_subtypes<T>(
+    mut attempt: impl FnMut(DisplayProfileSubtype) -> Result<T, String>,
+) -> Result<T, String> {
+    match attempt(DisplayProfileSubtype::StandardDisplayColorMode) {
+        Ok(value) => Ok(value),
+        Err(standard_error) => attempt(DisplayProfileSubtype::None).map_err(|legacy_error| {
+            format!(
+                "{}: {standard_error} | {}: {legacy_error}",
+                DisplayProfileSubtype::StandardDisplayColorMode.label(),
+                DisplayProfileSubtype::None.label(),
+            )
+        }),
+    }
+}
+
+fn query_wcs_default_subtype(
+    scope: windows::Win32::UI::ColorSystem::WCS_PROFILE_MANAGEMENT_SCOPE,
+    device: windows::core::PCWSTR,
+    subtype: DisplayProfileSubtype,
+) -> Result<String, String> {
+    use windows::core::PWSTR;
+    use windows::Win32::UI::ColorSystem::*;
+    let mut bytes = 0u32;
+    unsafe {
+        if !WcsGetDefaultColorProfileSize(scope, device, CPT_ICC, subtype.to_win32(), 0, &mut bytes)
+            .as_bool()
+        {
+            return Err(format!(
+                "WcsGetDefaultColorProfileSize(scope={} subtype={}): {}",
+                scope.0,
+                subtype.label(),
+                windows::core::Error::from_win32()
+            ));
+        }
+        if bytes < 2 || bytes % 2 != 0 || bytes > 65536 {
+            return Err(format!("WCS returned invalid profile buffer size: {bytes}"));
+        }
+        let mut name = vec![0u16; bytes as usize / 2];
+        if !WcsGetDefaultColorProfile(
+            scope,
+            device,
+            CPT_ICC,
+            subtype.to_win32(),
+            0,
+            bytes,
+            PWSTR(name.as_mut_ptr()),
+        )
+        .as_bool()
+        {
+            return Err(format!(
+                "WcsGetDefaultColorProfile(scope={} subtype={}): {}",
+                scope.0,
+                subtype.label(),
+                windows::core::Error::from_win32()
+            ));
+        }
+        let end = name
+            .iter()
+            .position(|v| *v == 0)
+            .ok_or("WCS returned an unterminated profile name")?;
+        if end == 0 {
+            return Err("WCS returned an empty profile name".into());
+        }
+        Ok(String::from_utf16_lossy(&name[..end]))
+    }
+}
+
 fn query_profile_association(pnp: &str, device_id: &str) -> Result<ProfileAssociation, String> {
-    use windows::core::{PCWSTR, PWSTR};
+    use windows::core::PCWSTR;
     use windows::Win32::{Foundation::BOOL, UI::ColorSystem::*};
     let device: Vec<u16> = pnp.encode_utf16().chain(Some(0)).collect();
     let device = PCWSTR(device.as_ptr());
     let mut per_user = BOOL(0);
     let scope_query = unsafe { WcsGetUsePerUserProfiles(device, CLASS_MONITOR, &mut per_user) };
-    let scope_error =
-        (!scope_query.as_bool()).then(|| windows::core::Error::from_win32().to_string());
-    let per_user = scope_query.as_bool() && per_user.as_bool();
+    if !scope_query.as_bool() {
+        return Err(format!(
+            "WcsGetUsePerUserProfiles: {}",
+            windows::core::Error::from_win32()
+        ));
+    }
+    let per_user = per_user.as_bool();
     let scope = if per_user {
         WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER
     } else {
@@ -1600,53 +2822,7 @@ fn query_profile_association(pnp: &str, device_id: &str) -> Result<ProfileAssoci
     };
     profile_association_with_fallback(
         per_user,
-        || {
-            if let Some(error) = scope_error {
-                return Err(format!("WcsGetUsePerUserProfiles: {error}"));
-            }
-            let mut bytes = 0u32;
-            unsafe {
-                // Microsoft documents CPT_ICC + CPST_NONE for a device's default.
-                // CPST_PERCEPTUAL belongs to GMMP rendering-intent profiles.
-                if !WcsGetDefaultColorProfileSize(scope, device, CPT_ICC, CPST_NONE, 0, &mut bytes)
-                    .as_bool()
-                {
-                    return Err(format!(
-                        "WcsGetDefaultColorProfileSize(scope={} subtype=CPST_NONE): {}",
-                        scope.0,
-                        windows::core::Error::from_win32()
-                    ));
-                }
-                if bytes < 2 || bytes % 2 != 0 || bytes > 65536 {
-                    return Err(format!("WCS returned invalid profile buffer size: {bytes}"));
-                }
-                let mut name = vec![0u16; bytes as usize / 2];
-                if !WcsGetDefaultColorProfile(
-                    scope,
-                    device,
-                    CPT_ICC,
-                    CPST_NONE,
-                    0,
-                    bytes,
-                    PWSTR(name.as_mut_ptr()),
-                )
-                .as_bool()
-                {
-                    return Err(format!(
-                        "WcsGetDefaultColorProfile: {}",
-                        windows::core::Error::from_win32()
-                    ));
-                }
-                let end = name
-                    .iter()
-                    .position(|v| *v == 0)
-                    .ok_or("WCS returned an unterminated profile name")?;
-                if end == 0 {
-                    return Err("WCS returned an empty profile name".into());
-                }
-                Ok(String::from_utf16_lossy(&name[..end]))
-            }
-        },
+        || try_display_profile_subtypes(|subtype| query_wcs_default_subtype(scope, device, subtype)),
         || read_output_icc_profile(device_id),
     )
 }
@@ -1762,18 +2938,24 @@ fn prepare_icc_profile_standard(
                     )
                     .as_bool(),
                 );
-                check(
-                    "WcsSetDefaultColorProfile",
-                    WcsSetDefaultColorProfile(
+                if let Err(error) = try_display_profile_subtypes(|subtype| {
+                    if WcsSetDefaultColorProfile(
                         WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
                         device,
                         CPT_ICC,
-                        CPST_NONE,
+                        subtype.to_win32(),
                         0,
                         name,
                     )
-                    .as_bool(),
-                );
+                    .as_bool()
+                    {
+                        Ok(())
+                    } else {
+                        Err(windows::core::Error::from_win32().to_string())
+                    }
+                }) {
+                    failures.push(format!("WcsSetDefaultColorProfile: {error}"));
+                }
             }
             if failures.is_empty() {
                 Ok(())
@@ -1824,8 +3006,8 @@ pub(crate) fn prepare_preset_icc_standard(
 
 /// Transition/manual helper: explicitly uses WCS/GDI. Caller holds the latch.
 pub(crate) fn apply_icc_profile_standard(profile_path: &str, device_id: Option<String>) -> Result<(), String> {
-    let target = crate::nvidia::resolve_display_id(device_id.clone());
-    let icc_data = prepare_icc_profile_standard(profile_path, device_id.clone())?;
+    let target = crate::nvidia::resolve_display_id(device_id);
+    let icc_data = prepare_icc_profile_standard(profile_path, Some(target.clone()))?;
     let previous_base = crate::nvidia::icc_base_for_display(&target);
     use windows::Win32::UI::ColorSystem::*;
     unsafe {
@@ -1840,16 +3022,10 @@ pub(crate) fn apply_icc_profile_standard(profile_path: &str, device_id: Option<S
                     ramp[2][128] >> 8
                 ),
             );
-            // 获取目标显示器的 adapter device_id (\\.\DISPLAYx)
-            let adapter_id = device_id.unwrap_or_else(|| {
-                get_display_monitors()
-                    .ok()
-                    .and_then(|ms| ms.into_iter().find(|m| m.is_primary).map(|m| m.device_id))
-                    .unwrap_or_default()
-            });
+            let adapter_id = &target;
 
             // 同步给 nvidia 调节层，后续滑块调节将在此基础上叠加
-            crate::nvidia::set_icc_base_ramp_for_display(&adapter_id, Some(ramp));
+            crate::nvidia::set_icc_base_ramp_for_display(adapter_id, Some(ramp));
 
             // 用 adapter name 创建 DC
             let adapter_w: Vec<u16> = adapter_id.encode_utf16().chain(std::iter::once(0)).collect();
@@ -1880,12 +3056,12 @@ pub(crate) fn apply_icc_profile_standard(profile_path: &str, device_id: Option<S
                         result.as_bool()
                     ),
                 );
-                crate::debug_recorder::verify_ramp(&adapter_id, &gamma_ramp);
+                crate::debug_recorder::verify_ramp(adapter_id, &gamma_ramp);
                 // 写入成功即缓存为该显示器的最终 LUT（恢复调度的期望曲线）。
                 // 若随后还有 NVIDIA 滑块叠加，apply_gamma_ramp_locked 会再以
                 // 合成结果覆盖缓存，方案应用结束时缓存就是真正的最终曲线。
                 if result.as_bool() {
-                    crate::nvidia::cache_final_ramp(&adapter_id, &gamma_ramp);
+                    crate::nvidia::cache_final_ramp(adapter_id, &gamma_ramp);
                 }
                 let _ = windows::Win32::Graphics::Gdi::DeleteDC(hdc);
                 if !result.as_bool() {
@@ -2119,6 +3295,69 @@ mod profile_association_tests {
             },
         );
         assert_eq!(result, Err("association failed".into()));
+    }
+
+    #[test]
+    fn acm_standard_mode_profile_updates_instead_of_skipping_on_gdi_srgb() {
+        let mut queried = Vec::new();
+        let mut updated = false;
+        let changed = ensure_profile_association(
+            "sRGB Color Space Profile.icm",
+            || {
+                profile_association_with_fallback(
+                    true,
+                    || {
+                        try_display_profile_subtypes(|subtype| {
+                            queried.push(subtype);
+                            match subtype {
+                                DisplayProfileSubtype::StandardDisplayColorMode => {
+                                    Ok("原色降曝.icc".into())
+                                }
+                                DisplayProfileSubtype::None => {
+                                    Err("ERROR_FILE_NOT_FOUND".into())
+                                }
+                            }
+                        })
+                    },
+                    || panic!("GDI virtualized sRGB must not mask an ACM WCS default"),
+                )
+            },
+            |enable_per_user| {
+                assert!(!enable_per_user);
+                updated = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(queried, vec![DisplayProfileSubtype::StandardDisplayColorMode]);
+        assert!(changed);
+        assert!(updated);
+    }
+
+    #[test]
+    fn subtype_helper_falls_back_to_cpst_none_and_reports_both_errors() {
+        let mut attempted = Vec::new();
+        let fallback = try_display_profile_subtypes(|subtype| {
+            attempted.push(subtype);
+            match subtype {
+                DisplayProfileSubtype::StandardDisplayColorMode => Err("win32=87".into()),
+                DisplayProfileSubtype::None => Ok("legacy.icc".to_string()),
+            }
+        })
+        .unwrap();
+        assert_eq!(fallback, "legacy.icc");
+        assert_eq!(
+            attempted,
+            vec![
+                DisplayProfileSubtype::StandardDisplayColorMode,
+                DisplayProfileSubtype::None,
+            ]
+        );
+
+        let err = try_display_profile_subtypes::<()>(|subtype| Err(format!("fail-{subtype:?}")))
+            .unwrap_err();
+        assert!(err.contains("CPST_STANDARD_DISPLAY_COLOR_MODE"));
+        assert!(err.contains("CPST_NONE"));
     }
 }
 

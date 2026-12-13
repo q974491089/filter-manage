@@ -75,3 +75,28 @@ v3 用户确认方案应用与单向闪动已恢复正常。13 次方案点击�
 - 新增 `import_market_plan_icc({ planId: string, fileName: string }) -> Result<String, String>`：检查 `plan_market` 原生门控并校验 `planId`（1–64 位 ASCII 字母数字/`-`/`_`），从 `{market_api_base}/api/market/plans/{planId}/icc` 下载（≤2 MB，流式上限保护）、校验 `acsp` 魔数与声明长度，经 `install_icc_bytes` 落盘系统色彩目录（同内容去重、同名自动加序号并触发 `cloud_sync::notify_local_change()`），返回最终文件名。
 - 新增 `fetch_market_plan_icc_base64({ planId: string }) -> Result<String, String>`：同源校验并下载方案 ICC 字节，返回标准 Base64 供详情页 `render_builtin_icc_preview` 模拟效果，不写入磁盘。
 - 移除废弃命令 `import_market_icc`（旧纯 ICC 市场已由方案广场替代）；既有 `import_shared_icc` 保持不变。详见 [plan-market.md](./plan-market.md)。
+
+## Windows 11 ACM/HDR 下 WCS 默认 ICC 关联与多屏回弹修复（2026-12-07）
+
+- **根因**：Windows 11 24H2 开启自动色彩管理（ACM，`activeColorMode == 1`）或 HDR（`activeColorMode == 2`）时，`mscms.dll` 对 `WcsGetDefaultColorProfile(..., CPT_ICC, CPST_NONE)` 直接返回 `ERROR_FILE_NOT_FOUND`（2）；此前 `query_profile_association` 回退到 GDI `GetICMProfileW`，而 ACM 下 `GetICMProfileW` 始终返回虚拟化的 `sRGB Color Space Profile.icm`，导致恢复默认 sRGB 时误判为「已关联相同配置」并跳过 `WcsSetDefaultColorProfile`。结果上次应用的自定义 ICC 永久滞留为主屏 WCS 默认项，开机登录与开关副屏触发 Windows Calibration Loader / DWM 重载时将主屏回弹为旧 ICC，而未关联自定义配置的新副屏正常加载 sRGB。此外 HDR 下 `CPST_NONE` 写入会被路由至 `ICMProfileAC` 而非标准 `ICMProfile`。
+- **WCS 子类型查询与写入修正（`src-tauri/src/icc.rs`）**：新增 `DisplayProfileSubtype`（`StandardDisplayColorMode` 对应 `CPST_STANDARD_DISPLAY_COLOR_MODE = 7`、`None` 对应 `CPST_NONE = 4`）、`try_display_profile_subtypes` 与 `query_wcs_default_subtype`。`query_profile_association` 在 `WcsGetUsePerUserProfiles` 失败时直接报错不再盲目回退 GDI；查询与 `WcsSetDefaultColorProfile` 均优先使用 `CPST_STANDARD_DISPLAY_COLOR_MODE`，仅在旧系统不支持时回退 `CPST_NONE`，且仅当两种子类型均确认无显式 WCS 默认记录时才回退 `GetICMProfileW`。`apply_icc_profile_standard` 统一复用同一解析后的目标显示器 `target`。
+- **启动/托盘短时回读与多屏 UI 绑定（`src-tauri/src/tray.rs`、`src-tauri/src/color_backend.rs`、`src/App.tsx`）**：将 `color_backend::schedule_preset_settle` 调整为 `pub(crate)`，在 `tray::apply_color_config_locked_with_source` 的非进程监听（`startup`/`tray`/`shortcut`/`debug`）标准后端应用后补充 250ms/750ms 有界回读补写，覆盖 WCS 变更后异步 Calibration Loader 覆盖；前端 `monitors-changed` 通过 `selectedMonitorPnpRef` 优先按 `pnp_id` 追踪物理显示器，避免热插拔重编号 `\\.\DISPLAY1`/`\\.\DISPLAY2` 导致选中漂移。
+- **验证**：`cargo check --all-targets --locked` 零警告、`cargo test --lib --locked -- --test-threads=1`（220 通过、2 忽略，含 ACM 关联跳过回归与子类型回退单测）、`live_primary_icc_query_probe` 在 Windows 11 24H2 ACM 主屏直接返回 WCS 默认裸文件名并实测将 `sRGB Color Space Profile.icm` 写回注册表 `ICMProfile` 末尾活动默认位；前端 `tsc --noEmit` 与 `node --test src/lib/*.test.mjs`（143/143）全过。无 IPC 接口或配置字段变更。
+
+## 分辨率安全切换、模式过滤与 15 秒自动回滚（2026-12-12）
+
+- **根因**：此前 `set_display_mode_unlocked` 从零手拼仅含宽/高/刷新率的 `DEVMODEW`（遗漏 `dmBitsPerPel`、`dmDisplayFlags`、`dmDisplayFixedOutput` 等驱动字段），枚举上限硬编码 1024 且未过滤隔行（`DM_INTERLACED`）/灰度/低色深模式，缺省刷新率时盲选最高值；同时切换直接携带 `CDS_UPDATEREGISTRY` 立即写入注册表且无倒计时回滚保护，AMD 驱动切换异常模式花屏后重启仍加载注册表坏模式。
+- **模式枚举与 `DEVMODEW` 复用（`src-tauri/src/icc.rs`）**：
+  - `get_display_modes` 与切换选择统一提升上限至 `8192`，剔除 `DM_INTERLACED` / `DM_GRAYSCALE`、非匹配色深与旋转方向不一致条目。
+  - 缺省刷新率择优改为「精确命中当前 Hz → 不超过当前 Hz 的最高值 → 全部偏高时取最接近的最低值」，不再盲目跳升超频/带宽临界刷新率。
+  - 切换时直接复用 `EnumDisplaySettingsExW` 返回的完整 `DEVMODEW`（优先匹配当前 `dmDisplayFixedOutput`，其次 `DMDFO_DEFAULT`，清零 `dmDriverExtra` 并剥离 `DM_POSITION`）。
+- **两段式动态切换与 15 秒后端看门狗**：
+  - 任何分辨率切换（手动、UI 方案、托盘/快捷键/进程监听）均先以 `dwFlags = 0` 动态生效，绝不在未确认前写入 `CDS_UPDATEREGISTRY`；方案路径切换后增加 `250ms` 稳定缓冲（`RESOLUTION_SETTLE_DELAY`）再写 ICC / Gamma LUT / ADLX。
+  - 新增后台看门狗线程（`init_resolution_guard` / `shutdown_resolution_guard`）：前台切换后立即挂接 15 秒超时自动还原原始 `DEVMODEW` 并恢复 `RESOLUTION_UNDO`，应用退出时若仍有未确认切换也立即还原；连续未确认切换保留最初已确认模式作为回滚基线。
+  - 仅手动切换（`apply_config_resolution` / `set_display_mode`）在用户明确确认后以 `CDS_UPDATEREGISTRY` 持久化；方案切换（`apply_display_color_config` / `apply_preset_resolution` / 后台路径）确认后也保持仅本次会话生效，不改写系统默认分辨率。
+- **新增/更新命令与事件**：
+  - `apply_config_resolution` / `set_display_mode` / `apply_preset_resolution` 改为 `async` + `spawn_blocking`（不再阻塞主消息线程）；前两者返回 `Option<PendingResolutionConfirmation>`。
+  - 新增 `get_pending_resolution_confirmation() -> Option<PendingResolutionConfirmation>`（前端挂载补同步，防事件竞态）。
+  - 新增 `confirm_resolution_change({ token: number }) -> Result<bool, String>` 与 `revert_resolution_change({ token: number }) -> Result<bool, String>`。
+  - 新增事件 `resolution-confirmation-changed`（payload：`pending` / `confirmed` / `reverted_manual` / `reverted_timeout` / `cleared`）；前端 `ResolutionConfirmModal` 展示倒计时并默认聚焦「立即还原」且绑定 `Esc` 立即还原，防止盲操作误确认。
+- **验证**：`cargo check --all-targets --locked` 零警告、`cargo test --lib --locked -- --test-threads=1`（225 通过、2 忽略，含新增 5 项 `DEVMODEW` 布局/过滤/刷新率/守卫状态机单测）、前端 `npx tsc --noEmit`、`node --test src/lib/*.test.mjs`（149/149）与 `npm run build` 全部通过。
