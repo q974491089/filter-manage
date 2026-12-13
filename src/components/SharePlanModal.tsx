@@ -115,7 +115,7 @@ export default function SharePlanModal({
           `${tokens.gatewayUrl}/v1/icc`,
           tokens.iccToken,
           bytes.sha256,
-          buffer.buffer,
+          buffer.buffer as ArrayBuffer,
           "application/vnd.iccprofile",
         );
         setIccState("in-library");
@@ -146,7 +146,7 @@ export default function SharePlanModal({
         );
         if (cancelled) return;
         const bytes = base64ToBytes(file.base64);
-        const sha = await sha256Hex(bytes.buffer);
+        const sha = await sha256Hex(bytes.buffer as ArrayBuffer);
         if (cancelled) return;
         setIccBytes({ base64: file.base64, sha256: sha, size: file.sizeBytes });
         const exists = await checkShareIcc(sha);

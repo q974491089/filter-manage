@@ -17,7 +17,7 @@ export async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
   return bytesToHex(sha256(new Uint8Array(buffer)));
 }
 
-export function base64ToBytes(base64: string): Uint8Array {
+export function base64ToBytes(base64: string) {
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) {
