@@ -79,9 +79,6 @@ export default function ReportPlanModal({
       data-components="ReportPlanModal"
       data-name="report-plan-modal"
       className="fixed inset-0 z-[120] flex items-center justify-center bg-black/60 p-4 backdrop-blur-[2px]"
-      onClick={() => {
-        if (!submitting) onClose();
-      }}
     >
       <div
         ref={modalRef}
@@ -89,8 +86,7 @@ export default function ReportPlanModal({
         aria-modal="true"
         aria-labelledby="report-plan-title"
         tabIndex={-1}
-        onClick={(e) => e.stopPropagation()}
-        className="z-[130] flex w-[460px] max-w-[94vw] max-h-[88vh] flex-col overflow-hidden rounded-xl border border-outline-variant/25 bg-surface-container shadow-2xl"
+        className="z-[130] flex w-[460px] max-w-[94vw] max-h-[88vh] flex-col overflow-hidden rounded-xl border border-outline-variant/25 bg-surface-container"
       >
         {/* Header */}
         <div className="flex items-start justify-between gap-md border-b border-outline-variant/15 px-lg pt-lg pb-md shrink-0">

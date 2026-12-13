@@ -577,10 +577,16 @@ function SettingsModal({
             onClick={() => {
               if (!cloudSyncBusy) onShowAbout();
             }}
-            className="flex items-center gap-3 p-3 rounded-lg transition-all duration-200 font-title-sm text-title-sm active:scale-95 mt-auto text-on-surface-variant hover:bg-surface-variant/40 hover:text-on-surface disabled:opacity-40 disabled:cursor-not-allowed"
+            data-name="settings-about-button"
+            className="flex items-center justify-between gap-2 p-3 rounded-lg transition-all duration-200 font-title-sm text-title-sm active:scale-95 mt-auto text-on-surface-variant hover:bg-surface-variant/40 hover:text-on-surface disabled:opacity-40 disabled:cursor-not-allowed"
           >
-            <Icon name="info" />
-            <span>关于应用</span>
+            <span className="flex items-center gap-3 min-w-0">
+              <Icon name="info" />
+              <span>关于应用</span>
+            </span>
+            <span className="shrink-0 text-[11px] font-medium tabular-nums text-on-surface-variant/65">
+              v{__APP_VERSION__}
+            </span>
           </button>
         </div>
 

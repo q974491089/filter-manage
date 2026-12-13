@@ -8,11 +8,19 @@ interface CategoryFilterBarProps {
   loading?: boolean;
 }
 
-const pillBase =
-  "h-7 px-3 rounded-full border font-label-md text-label-md whitespace-nowrap shrink-0 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary";
-const pillActive = "bg-primary/15 text-primary border-primary/45";
-const pillIdle =
-  "bg-surface-container text-on-surface-variant border-outline-variant/25 hover:bg-surface-container-high hover:text-on-surface";
+const parentBase =
+  "h-7 px-2.5 rounded-md text-[12px] leading-none whitespace-nowrap shrink-0 transition-colors duration-150 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary";
+const parentActive =
+  "bg-primary/14 text-primary font-semibold ring-1 ring-inset ring-primary/25";
+const parentIdle =
+  "font-medium text-on-surface-variant hover:bg-surface-container-high/80 hover:text-on-surface";
+
+const childBase =
+  "h-6 px-2.5 rounded-full text-[11px] leading-none whitespace-nowrap shrink-0 transition-colors duration-150 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary";
+const childActive =
+  "bg-primary/14 text-primary font-semibold ring-1 ring-inset ring-primary/25";
+const childIdle =
+  "font-medium text-on-surface-variant/85 bg-surface-container-high/45 hover:bg-surface-container-high hover:text-on-surface";
 
 export default function CategoryFilterBar({
   groups,
@@ -30,29 +38,29 @@ export default function CategoryFilterBar({
     <div
       data-components="CategoryFilterBar"
       data-name="category-filter-bar"
-      className="space-y-xs"
+      className="space-y-1.5"
     >
-      {/* 一级大类 */}
+      {/* 一级大类：无边框轻芯片，降低工具栏噪点 */}
       <div
         data-name="category-parent-row"
         role="group"
         aria-label="方案大类筛选"
-        className="flex items-center gap-xs overflow-x-auto custom-scrollbar pb-0.5"
+        className="flex items-center gap-1 overflow-x-auto custom-scrollbar"
       >
         <button
           type="button"
           aria-pressed={selectedParent === ""}
           onClick={() => onChange("", "")}
-          className={`${pillBase} ${selectedParent === "" ? pillActive : pillIdle}`}
+          className={`${parentBase} ${selectedParent === "" ? parentActive : parentIdle}`}
         >
           全部
         </button>
 
         {loading && groups.length === 0 ? (
           <>
-            <span className="h-7 w-14 rounded-full bg-surface-container-high animate-pulse motion-reduce:animate-none shrink-0" />
-            <span className="h-7 w-16 rounded-full bg-surface-container-high animate-pulse motion-reduce:animate-none shrink-0" />
-            <span className="h-7 w-14 rounded-full bg-surface-container-high animate-pulse motion-reduce:animate-none shrink-0" />
+            <span className="h-7 w-14 rounded-md bg-surface-container-high animate-pulse motion-reduce:animate-none shrink-0" />
+            <span className="h-7 w-16 rounded-md bg-surface-container-high animate-pulse motion-reduce:animate-none shrink-0" />
+            <span className="h-7 w-14 rounded-md bg-surface-container-high animate-pulse motion-reduce:animate-none shrink-0" />
           </>
         ) : (
           groups.map((group) => {
@@ -63,7 +71,7 @@ export default function CategoryFilterBar({
                 type="button"
                 aria-pressed={active}
                 onClick={() => onChange(group.key, "")}
-                className={`${pillBase} ${active ? pillActive : pillIdle}`}
+                className={`${parentBase} ${active ? parentActive : parentIdle}`}
               >
                 {group.name}
               </button>
@@ -72,21 +80,19 @@ export default function CategoryFilterBar({
         )}
       </div>
 
-      {/* 二级子分类：选中某一级大类时展开 */}
+      {/* 二级子分类：选中某一级大类时展开，弱化视觉权重以区分层级 */}
       {activeGroup && visibleChildren.length > 0 ? (
         <div
           data-name="category-child-row"
           role="group"
           aria-label={`${activeGroup.name}子分类筛选`}
-          className="flex items-center gap-xs overflow-x-auto custom-scrollbar pb-0.5 pl-1"
+          className="flex items-center gap-1.5 overflow-x-auto custom-scrollbar"
         >
           <button
             type="button"
             aria-pressed={selectedCategory === ""}
             onClick={() => onChange(activeGroup.key, "")}
-            className={`${pillBase} h-6 text-[11px] ${
-              selectedCategory === "" ? pillActive : pillIdle
-            }`}
+            className={`${childBase} ${selectedCategory === "" ? childActive : childIdle}`}
           >
             全部{activeGroup.name}
           </button>
@@ -98,7 +104,7 @@ export default function CategoryFilterBar({
                 type="button"
                 aria-pressed={active}
                 onClick={() => onChange(activeGroup.key, child.key)}
-                className={`${pillBase} h-6 text-[11px] ${active ? pillActive : pillIdle}`}
+                className={`${childBase} ${active ? childActive : childIdle}`}
               >
                 {child.name}
               </button>

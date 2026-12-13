@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { AuthSession } from "../../lib/auth";
 import {
@@ -75,7 +75,6 @@ export interface PlanDetailModalProps {
   onClose: () => void;
   onOpenLogin: () => void;
   onPlanUpdated: (updated: MarketPlan) => void;
-  onUnfavorited?: (planId: string) => void;
   onPlanImported: (name: string, importedIcc: boolean) => Promise<void> | void;
   onApplyImportedConfig: (name: string) => Promise<void>;
   showToast: (type: "success" | "error", text: string) => void;
@@ -101,7 +100,6 @@ export default function PlanDetailModal({
   onClose,
   onOpenLogin,
   onPlanUpdated,
-  onUnfavorited,
   onPlanImported,
   onApplyImportedConfig,
   showToast,
@@ -159,13 +157,28 @@ export default function PlanDetailModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [planId]);
 
-  // 静默刷新最新详情（获取最新点赞/收藏/导入数与登录态标记）
+  const onPlanUpdatedRef = useRef(onPlanUpdated);
+  onPlanUpdatedRef.current = onPlanUpdated;
+
+  // 列表接口已返回完整方案字段，普通点开详情不额外发请求；
+  // 仅当详情弹窗处于打开态且用户在弹窗内完成登录/切换账号时，补拉一次个人点赞/收藏态。
+  const sessionAccountId = session?.account.id ?? null;
+  const openedSessionAccountIdRef = useRef<string | null>(sessionAccountId);
+  useEffect(() => {
+    openedSessionAccountIdRef.current = sessionAccountId;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, planId]);
+
   useEffect(() => {
     if (!open || !planId || plan?.status !== "PUBLISHED") return;
+    if (openedSessionAccountIdRef.current === sessionAccountId) return;
+    openedSessionAccountIdRef.current = sessionAccountId;
+    if (sessionAccountId === null) return;
+
     let cancelled = false;
     void getMarketPlan(planId)
       .then((fresh) => {
-        if (!cancelled) onPlanUpdated(fresh);
+        if (!cancelled) onPlanUpdatedRef.current(fresh);
       })
       .catch(() => {
         // 使用列表快照展示即可，不打扰用户
@@ -173,8 +186,7 @@ export default function PlanDetailModal({
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, planId, session?.account.id]);
+  }, [open, planId, plan?.status, sessionAccountId]);
 
   // 放大层打开时拦截 Esc，不连带关掉详情弹窗
   useEffect(() => {
@@ -397,7 +409,6 @@ export default function PlanDetailModal({
         favoritedByMe: res.favorited,
         favoriteCount: res.favoriteCount,
       });
-      if (!res.favorited) onUnfavorited?.(plan.id);
     } catch (err) {
       onPlanUpdated(plan);
       if (isUnauthorizedPlanMarketError(err)) {
@@ -566,9 +577,6 @@ export default function PlanDetailModal({
       data-components="PlanDetailModal"
       data-name="plan-detail-modal"
       className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-3 backdrop-blur-[2px] sm:p-5"
-      onClick={() => {
-        if (!importing) onClose();
-      }}
     >
       <div
         ref={modalRef}
@@ -576,8 +584,7 @@ export default function PlanDetailModal({
         aria-modal="true"
         aria-labelledby="plan-detail-title"
         tabIndex={-1}
-        onClick={(e) => e.stopPropagation()}
-        className="relative z-[110] flex w-[680px] max-w-[95vw] max-h-[92vh] flex-col overflow-hidden rounded-xl border border-outline-variant/25 bg-surface-container shadow-2xl animate-[slide-fade-up_0.24s_cubic-bezier(0.16,1,0.3,1)_forwards] motion-reduce:animate-none"
+        className="relative z-[110] flex w-[680px] max-w-[95vw] max-h-[92vh] flex-col overflow-hidden rounded-xl border border-outline-variant/25 bg-surface-container animate-[slide-fade-up_0.24s_cubic-bezier(0.16,1,0.3,1)_forwards] motion-reduce:animate-none"
       >
         {/* 头部品牌色洗染 */}
         <div
@@ -600,7 +607,7 @@ export default function PlanDetailModal({
                 </span>
               ) : null}
               {plan.isFeatured ? (
-                <span className="inline-flex items-center gap-0.5 rounded bg-amber-500 px-1.5 py-0.5 text-[11px] font-semibold leading-none text-white">
+                <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-semibold leading-none text-amber-700 dark:text-amber-300 ring-1 ring-inset ring-amber-500/25">
                   <Icon name="star" filled className="text-[12px]" />
                   精选
                 </span>
@@ -670,13 +677,13 @@ export default function PlanDetailModal({
                     ) : (
                       <div className="h-full w-full animate-pulse bg-surface-container-highest motion-reduce:animate-none" />
                     )}
-                    <span className="pointer-events-none absolute bottom-sm right-sm flex items-center gap-xs rounded bg-black/65 px-sm py-xs text-[11px] text-white opacity-75 transition-opacity group-hover:opacity-100">
+                    <span className="pointer-events-none absolute bottom-sm right-sm flex items-center gap-xs rounded-md bg-black/60 backdrop-blur-md ring-1 ring-white/12 px-sm py-xs text-[11px] text-white opacity-80 transition-opacity group-hover:opacity-100">
                       <Icon name="zoom_in" className="text-[14px]" />
                       点击放大
                     </span>
                   </button>
 
-                  <span className="pointer-events-none absolute left-sm top-sm rounded bg-black/70 px-sm py-xs text-[11px] text-white">
+                  <span className="pointer-events-none absolute left-sm top-sm rounded-md bg-black/60 backdrop-blur-md ring-1 ring-white/12 px-sm py-xs text-[11px] text-white">
                     {previewBadgeText}
                   </span>
                 </div>
@@ -705,7 +712,7 @@ export default function PlanDetailModal({
               {iccPreviewNote ? (
                 <p
                   role="status"
-                  className="flex items-center gap-1 text-[11px] text-amber-400"
+                  className="flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-300"
                 >
                   <Icon name="warning" className="text-[14px]" />
                   {iccPreviewNote}
@@ -739,7 +746,7 @@ export default function PlanDetailModal({
                   onClick={() => void handleToggleLike()}
                   className={`inline-flex h-8 items-center gap-1 rounded-md border px-2.5 font-label-md text-label-md tabular-nums transition-colors disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${
                     plan.likedByMe
-                      ? "border-rose-400/40 bg-rose-400/10 text-rose-400"
+                      ? "border-rose-500/35 bg-rose-500/10 text-rose-600 dark:text-rose-400"
                       : "border-outline-variant/30 bg-surface-container text-on-surface-variant hover:bg-surface-variant/50 hover:text-on-surface"
                   }`}
                 >
@@ -818,16 +825,16 @@ export default function PlanDetailModal({
               <h3 className="font-label-md text-label-md text-on-surface-variant">
                 色彩与显示参数
               </h3>
-              <div className="grid grid-cols-2 gap-x-md gap-y-2 rounded-lg bg-surface-container-high/50 px-md py-sm sm:grid-cols-3">
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                 {paramCells.map(([label, value]) => (
                   <div
                     key={label}
-                    className="flex min-w-0 items-baseline justify-between gap-sm"
+                    className="flex min-w-0 flex-col gap-0.5 rounded-lg border border-outline-variant/12 bg-surface-container-high/50 px-3 py-2"
                   >
-                    <span className="shrink-0 text-[12px] text-on-surface-variant">
+                    <span className="text-[11px] text-on-surface-variant/85">
                       {label}
                     </span>
-                    <span className="truncate font-label-md text-label-md font-medium text-on-surface tabular-nums">
+                    <span className="truncate text-[13px] font-semibold text-on-surface tabular-nums">
                       {value}
                     </span>
                   </div>

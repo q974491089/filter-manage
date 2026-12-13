@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { AuthSession } from "../../lib/auth";
 import {
   DEFAULT_PREVIEW_SCENE,
@@ -116,6 +116,10 @@ export default function PublishPlanModal({
   );
 
   const modalRef = useModalAccessibility(open, onClose, true, !submitting);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const onUnauthorizedRef = useRef(onUnauthorized);
+  onUnauthorizedRef.current = onUnauthorized;
 
   const enabledGroups = useMemo(
     () =>
@@ -255,8 +259,8 @@ export default function PublishPlanModal({
         if (cancelled) return;
         const parsed = parsePlanMarketError(err);
         if (parsed.code === "unauthorized") {
-          onClose();
-          onUnauthorized();
+          onCloseRef.current();
+          onUnauthorizedRef.current();
           return;
         }
         setIccState("error");
@@ -267,7 +271,7 @@ export default function PublishPlanModal({
     return () => {
       cancelled = true;
     };
-  }, [open, sourceIccName, onClose, onUnauthorized]);
+  }, [open, sourceIccName]);
 
   if (!open) return null;
 
@@ -391,9 +395,6 @@ export default function PublishPlanModal({
       data-components="PublishPlanModal"
       data-name="publish-plan-modal"
       className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-3 backdrop-blur-[2px] sm:p-5"
-      onClick={() => {
-        if (!submitting) onClose();
-      }}
     >
       <div
         ref={modalRef}
@@ -401,8 +402,7 @@ export default function PublishPlanModal({
         aria-modal="true"
         aria-labelledby="publish-plan-title"
         tabIndex={-1}
-        onClick={(e) => e.stopPropagation()}
-        className="relative z-[110] flex w-[620px] max-w-[95vw] max-h-[92vh] flex-col overflow-hidden rounded-xl border border-outline-variant/25 bg-surface-container shadow-2xl animate-[slide-fade-up_0.24s_cubic-bezier(0.16,1,0.3,1)_forwards] motion-reduce:animate-none"
+        className="relative z-[110] flex w-[620px] max-w-[95vw] max-h-[92vh] flex-col overflow-hidden rounded-xl border border-outline-variant/25 bg-surface-container animate-[slide-fade-up_0.24s_cubic-bezier(0.16,1,0.3,1)_forwards] motion-reduce:animate-none"
       >
         <div
           aria-hidden

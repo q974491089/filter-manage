@@ -155,9 +155,6 @@ export default function EditPlanModal({
       data-components="EditPlanModal"
       data-name="edit-plan-modal"
       className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-3 backdrop-blur-[2px] sm:p-5"
-      onClick={() => {
-        if (!submitting) onClose();
-      }}
     >
       <div
         ref={modalRef}
@@ -165,8 +162,7 @@ export default function EditPlanModal({
         aria-modal="true"
         aria-labelledby="edit-plan-title"
         tabIndex={-1}
-        onClick={(e) => e.stopPropagation()}
-        className="relative z-[110] flex w-[580px] max-w-[95vw] max-h-[90vh] flex-col overflow-hidden rounded-xl border border-outline-variant/25 bg-surface-container shadow-2xl animate-[slide-fade-up_0.24s_cubic-bezier(0.16,1,0.3,1)_forwards] motion-reduce:animate-none"
+        className="relative z-[110] flex w-[580px] max-w-[95vw] max-h-[90vh] flex-col overflow-hidden rounded-xl border border-outline-variant/25 bg-surface-container animate-[slide-fade-up_0.24s_cubic-bezier(0.16,1,0.3,1)_forwards] motion-reduce:animate-none"
       >
         {/* Header */}
         <div className="flex items-start justify-between gap-md border-b border-outline-variant/15 px-lg pt-lg pb-md shrink-0">
