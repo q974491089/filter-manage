@@ -40,10 +40,47 @@
     "landscape-peaks": "40% 50%", "landscape-pines": "50% 35%",
     "landscape-lake": "30% 50%", "landscape-ink": "50% 50%",
   });
+  const SAFE_POS_RE = /^[a-z0-9%\s.-]{1,40}$/i;
+  const dynamicAvatars = new Map();
+
+  function registerDynamicAvatars(list) {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (!item || typeof item.id !== "string" || typeof item.url !== "string") continue;
+      const id = item.id.trim();
+      const url = item.url.trim();
+      if (!id || !url.startsWith("https://")) continue;
+      const pos = typeof item.position === "string" && SAFE_POS_RE.test(item.position.trim())
+        ? item.position.trim()
+        : "50% 50%";
+      dynamicAvatars.set(id, { url, position: pos });
+    }
+  }
+
+  async function loadAvatarCatalog() {
+    try {
+      const res = await fetch(`${API_BASE}/api/market/avatars`, {
+        headers: { Accept: "application/json" },
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      registerDynamicAvatars(data?.items);
+      registerDynamicAvatars(data?.disabled);
+    } catch {
+      // 远端头像目录暂不可用时静默回退 12 款内置 v1 头像
+    }
+  }
 
   function authorAvatar(identifier) {
-    if (typeof identifier !== "string" || !Object.hasOwn(AVATAR_POSITIONS, identifier)) return "";
-    return `<img id="fm-author-avatar" class="fm-share-avatar" src="${ASSET_BASE}/avatars/v1/${identifier}.jpg" alt="" width="28" height="28" style="object-position:${AVATAR_POSITIONS[identifier]}" referrerpolicy="no-referrer">`;
+    if (typeof identifier !== "string") return "";
+    const id = identifier.trim();
+    if (!id) return "";
+    const dynamic = dynamicAvatars.get(id);
+    if (dynamic) {
+      return `<img id="fm-author-avatar" class="fm-share-avatar" src="${esc(dynamic.url)}" alt="" width="28" height="28" style="object-position:${esc(dynamic.position)}" referrerpolicy="no-referrer">`;
+    }
+    if (!Object.hasOwn(AVATAR_POSITIONS, id)) return "";
+    return `<img id="fm-author-avatar" class="fm-share-avatar" src="${ASSET_BASE}/avatars/v1/${id}.jpg" alt="" width="28" height="28" style="object-position:${AVATAR_POSITIONS[id]}" referrerpolicy="no-referrer">`;
   }
 
   // ─── 内置预览：浏览器本地渲染模拟效果（与客户端 Rust 渲染同一套数学） ───
@@ -401,10 +438,13 @@
     }
     skeleton();
     try {
-      const res = await fetch(
-        `${API_BASE}/api/market/shares/${encodeURIComponent(slug)}`,
-        { headers: { Accept: "application/json" } },
-      );
+      const [res] = await Promise.all([
+        fetch(
+          `${API_BASE}/api/market/shares/${encodeURIComponent(slug)}`,
+          { headers: { Accept: "application/json" } },
+        ),
+        loadAvatarCatalog(),
+      ]);
       if (!res.ok) {
         notFound();
         return;
