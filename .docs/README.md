@@ -1,5 +1,19 @@
 # Agent 内部文档
 
+### v0.8.1 — 2026-12-19 · 市场/账号双域名容灾、系统代理、验证码交互与开机 DVC 补写
+
+围绕「用户反馈发送验证码没反应」与「开机自启色彩饱和度偏高」两项问题完成全链路加固：线上市场与账号接口支持 `filter-manage-admin.xyls.us.kg` + `filter-manage-admin.6ya.kdns.fr` 粘性主备容灾，客户端全量 HTTP 通道接入 Windows 系统代理，补齐冷启动门控竞态、验证码弹窗交互提示以及开机自启 DVC 有界回读补写与窗口激活同步，并清理仓库内旧本地诊断工具目录。
+
+| 类型 | 端 | 说明 | 涉及文件 | 文档 |
+|------|----|------|---------|------|
+| 运维 | 生产 OpenResty + Cloudflare | `/opt/1panel/www/conf.d/filter-manage-admin.conf` 增加 `filter-manage-admin.6ya.kdns.fr` 并热重载；Cloudflare Tunnel（version 14）增量添加 `filter-manage-admin.6ya.kdns.fr -> http://172.18.0.1:80` 并创建代理 CNAME，公网 HTTPS 实测 `/api/market/auth/providers`、`/api/feature-flags`、`/api/market/avatars` 均 `200`，`POST /api/market/auth/email/send-code` 正常直达后端 | 服务器 `/opt/1panel/www/conf.d/filter-manage-admin.conf` + Cloudflare Tunnel/DNS | [environments.md](../.rules/environments.md) |
+| 改进 | 客户端 Rust | 根因：`PROD_MARKET_API` 原为单域名 `.us.kg` 且 `reqwest` 未启用系统代理、`auth::client()` 10s 超时紧贴 8s 同步 SMTP，叠加冷启动前端按缓存展示登录按钮但 `CLIENT_FEATURE_GATE` 尚未落定导致误拒。`server_env.rs` 新增 `PROD_MARKET_HOSTS`、`ordered_market_api_hosts()`、`remember_preferred_market_host()`、`RuntimeEnv.market_api_hosts` 及基于既有 `winreg` 的 `http_client_builder()`（支持环境变量与 Windows 系统代理且始终绕过回环地址，零新增 crate）；`auth.rs`/`account.rs`/`icc.rs` 接入安全主备切换（`GET` 传输/CF 520..526/530 切备；非幂等写请求仅 `err.is_connect()` 或 CF 522/523/525/526/530 切备，绝不并发双发或重放 `send-code`/`refresh`；OAuth `start`/`link/start` 固定主域名）；`auth::client()` 超时放宽至 `connect=6s / timeout=20s`；`features.rs` 补齐冷启动未落定门控等待 | `src-tauri/src/{server_env.rs,auth.rs,account.rs,features.rs,icc.rs,announcements.rs,cloud_sync.rs,updater.rs,auth_tests.rs}` | [client-auth.md](./api/client-auth.md) |
+| 修复 | 客户端前端 | 根因：`AuthModal.tsx` 与 `MyInfoModal.tsx` 用 `<label>` 同时包裹验证码输入框和发送按钮、空邮箱按钮被禁用点击无反馈、发送失败未弹 Toast 仅在底部显示错误。已改为独立 `<label htmlFor>`，空邮箱点击明确提示并聚焦，发码失败同步弹 Toast；`serverEnv.ts` 新增 `marketApiHosts` 与 `fetchMarket()` 粘性容灾并接入 `share.ts`/`remoteAvatars.ts`/`ImportShareModal.tsx` | `src/lib/{serverEnv.ts,serverEnv.test.mjs,share.ts,remoteAvatars.ts,shareAvatars.test.mjs,remoteAvatars.test.mjs}`, `src/components/{AuthModal.tsx,MyInfoModal.tsx,ImportShareModal.tsx}`, `src/hooks/useAccountSettings.ts` | [client-auth.md](./api/client-auth.md) |
+| 修复 | 客户端 Rust + 前端 | 根因：开机 0 秒计划任务自启早于 NVIDIA `nvcontainer` 插件加载完成且启动仅写入一次 DVC、`schedule_preset_settle` 只校验 LUT 不校验 DVC，前端仅在静默启动挂载时读一次驱动 DVC。`nvidia.rs`/`color_backend.rs`/`tray.rs` 新增开机自启有界 DVC 回读补写（+1.2s / +3.5s / +7.0s，受 `apply_generation` 保护不覆盖手动/游戏规则，无默认方案分支补齐 DVC 50）；`App.tsx` 窗口唤醒/聚焦且无未保存 DVC 编辑时自动回读驱动真实 DVC | `src-tauri/src/{nvidia.rs,color_backend.rs,tray.rs}`, `src/App.tsx` | — |
+| 清理 | 工程 / 协作规范 | 移除仓库内本地诊断工具目录并改为 `.tools/` 忽略（`4d8ba4a`）；同步将面向用户的人性化/口语化公告写作规范沉淀到 `.skills/shared/release-workflow/SKILL.md` | `.gitignore`, `.skills/shared/release-workflow/SKILL.md` | — |
+
+验证：Rust `cargo check --all-targets --locked` 零警告、`cargo test --lib --locked -- --test-threads=1`（230 通过、2 忽略）；前端 `npx tsc --noEmit`、`node --test src/lib/*.test.mjs`（151/151）、`npm run build`、`npm ci --dry-run` 与 `npm run docs:build` 全部通过；备用域名 `https://filter-manage-admin.6ya.kdns.fr` 公网 HTTPS 端到端实测通过。
+
 ### 缺陷修复 — 2026-12-12 · 分辨率安全切换、AMD 花屏诱因治理与 15 秒自动回滚保护
 
 修复用户反馈的「AMD 切换分辨率后花屏且重启无法恢复，只能重装系统」严重缺陷：彻底停止未确认前写入 `CDS_UPDATEREGISTRY`，补齐后端独立 15 秒自动回滚看门狗与前端防误触倒计时弹窗，并治理模式枚举、刷新率择优、手拼不完整 `DEVMODEW` 与切模式后 0ms 紧跟色彩写入等高危隐患。

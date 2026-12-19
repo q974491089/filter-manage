@@ -103,6 +103,8 @@ test("remote avatar catalog merges admin-uploaded R2/external avatars while keep
     "./serverEnv": {
       ensureEnvReady: async () => currentEnv,
       serverEnv: () => currentEnv,
+      fetchMarket: (path, init, env = currentEnv) =>
+        fetch(`${env.marketApiBase.replace(/\/+$/, "")}${path}`, init),
       subscribeServerEnv: (fn) => {
         envListeners.add(fn);
         return () => envListeners.delete(fn);

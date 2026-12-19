@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { invoke } from "../lib/ipc";
 import { Icon } from "./Icon";
 import AccountAvatar from "./AccountAvatar";
@@ -35,11 +35,13 @@ interface AccountCodeFieldProps {
 }
 
 function AccountCodeField({ name, code, cooldown, sending, disabled, onChange, onSend }: AccountCodeFieldProps) {
+  const inputId = useId();
   return (
-    <label data-component="AccountCodeField" data-name={name} className="flex flex-col gap-xs">
-      <span className="text-label-md text-on-surface-variant">邮箱验证码</span>
+    <div data-component="AccountCodeField" data-name={name} className="flex flex-col gap-xs">
+      <label htmlFor={inputId} className="text-label-md text-on-surface-variant">邮箱验证码</label>
       <div className="flex gap-sm">
         <input
+          id={inputId}
           className={inputClass}
           value={code}
           inputMode="numeric"
@@ -55,7 +57,7 @@ function AccountCodeField({ name, code, cooldown, sending, disabled, onChange, o
           {sending ? "发送中…" : cooldown > 0 ? `${cooldown}s 后重发` : "发送验证码"}
         </button>
       </div>
-    </label>
+    </div>
   );
 }
 

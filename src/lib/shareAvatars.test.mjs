@@ -52,7 +52,10 @@ test("share request serializes only documented fields and rejects custom avatars
     return Response.json({ slug: "abcdefghijklmnopqrstu1", item: { avatarId: "anime-ink" } }, { status: 201 });
   });
   const share = await loadModule("./share.ts", {
-    "./serverEnv": { serverEnv: () => ({ apiEnv: "staging", marketApiBase: "https://staging.example" }) },
+    "./serverEnv": {
+      serverEnv: () => ({ apiEnv: "staging", marketApiBase: "https://staging.example" }),
+      fetchMarket: (path, init) => fetch(`https://staging.example${path}`, init),
+    },
     "./shareAvatars": sharing,
   });
   const payload = {

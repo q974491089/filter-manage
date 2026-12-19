@@ -72,7 +72,7 @@ pub async fn check_update(
     let current = app.package_info().version.to_string();
     let hosts = crate::server_env::update_api_hosts();
 
-    let client = reqwest::Client::builder()
+    let client = crate::server_env::http_client_builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
         .build()
@@ -150,7 +150,7 @@ pub async fn download_update(
         .map(|u| u.version.clone())
         .unwrap_or_default();
 
-    let client = match reqwest::Client::builder()
+    let client = match crate::server_env::http_client_builder()
         .connect_timeout(Duration::from_secs(10))
         // 用「空闲读取超时」而不是 `timeout()` 的整请求超时：后者从连接开始计时到
         // body 读完为止，安装包大 + 网速慢时会在固定秒数被整段掐断，明明还在正常下载。

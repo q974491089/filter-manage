@@ -90,6 +90,10 @@ struct ClientFeatureTransition {
 }
 
 impl ClientFeatureGate {
+    fn is_login_pending(&self, current_env: &str) -> bool {
+        self.env != current_env || self.client_login_enabled.is_none()
+    }
+
     fn resolve_login(&self, current_env: &str, default_when_absent: bool) -> bool {
         if self.env == current_env {
             if let Some(enabled) = self.client_login_enabled {
@@ -217,6 +221,15 @@ pub(crate) fn client_login_enabled() -> bool {
     gate.resolve_login(&current_env(), cfg!(debug_assertions))
 }
 
+/// 首次远程开关尚未为当前环境落定时返回 true（避免冷启动时前端按缓存展示了登录按钮，
+/// 用户立即点发送验证码却因后端尚未拿到首包开关而被误拒）。
+pub(crate) fn client_login_gate_pending() -> bool {
+    let gate = CLIENT_FEATURE_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    gate.is_login_pending(&current_env())
+}
+
 pub(crate) fn cloud_sync_enabled() -> bool {
     let gate = CLIENT_FEATURE_GATE
         .lock()
@@ -336,7 +349,7 @@ fn write_cache(payload: &FeatureFlagsPayload) {
 async fn fetch_remote() -> Option<FeatureFlagsPayload> {
     let hosts = server_env::update_api_hosts();
 
-    let client = reqwest::Client::builder()
+    let client = server_env::http_client_builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
         .build()
@@ -532,9 +545,12 @@ mod nvidia_gate_tests {
             client_login_enabled: None,
             cloud_sync_enabled: None,
         };
+        assert!(gate.is_login_pending("production"));
         // Parent off forces child cloud_sync off even in dev mode (default_when_absent=true).
         let t1 = gate.commit("production", "production", 1, Some(false), Some(true), true);
         assert!(t1.committed);
+        assert!(!gate.is_login_pending("production"));
+        assert!(gate.is_login_pending("staging"));
         assert!(!t1.cloud_sync_enabled);
         assert!(!gate.resolve_login("production", true));
         assert!(!gate.resolve_cloud_sync("production", true));

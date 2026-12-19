@@ -3610,7 +3610,7 @@ async fn download_plan_icc_bytes_from_base(base: &str, plan_id: &str) -> Result<
     validate_plan_id(plan_id)?;
 
     let url = format!("{base}/api/market/plans/{plan_id}/icc");
-    let client = reqwest::Client::builder()
+    let client = crate::server_env::http_client_builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30))
         .build()
@@ -3659,8 +3659,29 @@ async fn download_plan_icc_bytes(plan_id: &str) -> Result<Vec<u8>, String> {
     if !crate::features::plan_market_enabled() {
         return Err("feature_disabled:方案广场暂未开放".to_string());
     }
-    let market_api = crate::server_env::market_api_base();
-    download_plan_icc_bytes_from_base(market_api, plan_id).await
+    let hosts = crate::server_env::ordered_market_api_hosts();
+    let mut last_err = String::from("下载失败");
+    for (idx, host) in hosts.iter().enumerate() {
+        match download_plan_icc_bytes_from_base(host, plan_id).await {
+            Ok(bytes) => {
+                crate::server_env::remember_preferred_market_host(host);
+                return Ok(bytes);
+            }
+            Err(err) => {
+                let retryable = err.starts_with("下载失败:")
+                    && !err.contains("HTTP 4")
+                    && !err.starts_with("feature_disabled:")
+                    && !err.starts_with("not_found:");
+                if idx + 1 < hosts.len() && retryable {
+                    eprintln!("[icc] plan ICC host {host} failed ({err}), trying backup");
+                    last_err = err;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(last_err)
 }
 
 /// 从方案广场下载并安装方案关联的 ICC 配置文件到系统色彩目录。
@@ -3738,7 +3759,7 @@ pub async fn import_shared_icc(
     file_name: String,
     title: String,
 ) -> Result<String, String> {
-    let market_api = crate::server_env::market_api_base();
+    let hosts = crate::server_env::ordered_market_api_hosts();
 
     if slug.is_empty()
         || slug.len() > 64
@@ -3749,18 +3770,40 @@ pub async fn import_shared_icc(
         return Err("无效的分享标识".to_string());
     }
 
-    let url = format!("{market_api}/api/market/shares/{slug}/icc");
-    let client = reqwest::Client::builder()
+    let client = crate::server_env::http_client_builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| format!("下载客户端初始化失败: {}", e))?;
 
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("下载失败: {}", e))?;
+    let mut resp_opt: Option<reqwest::Response> = None;
+    let mut last_err = String::from("下载失败");
+    for (idx, host) in hosts.iter().enumerate() {
+        let url = format!("{host}/api/market/shares/{slug}/icc");
+        let has_next = idx + 1 < hosts.len();
+        match client.get(&url).send().await {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                if has_next && matches!(code, 520 | 521 | 522 | 523 | 524 | 525 | 526 | 530) {
+                    eprintln!("[icc] share ICC host {host} returned HTTP {code}, trying backup");
+                    last_err = format!("下载失败: HTTP {}", resp.status());
+                    continue;
+                }
+                crate::server_env::remember_preferred_market_host(host);
+                resp_opt = Some(resp);
+                break;
+            }
+            Err(e) => {
+                last_err = format!("下载失败: {}", e);
+                if has_next {
+                    eprintln!("[icc] share ICC host {host} failed ({e}), trying backup");
+                    continue;
+                }
+                return Err(last_err);
+            }
+        }
+    }
+    let resp = resp_opt.ok_or(last_err)?;
     if !resp.status().is_success() {
         return Err(format!("下载失败: HTTP {}", resp.status()));
     }

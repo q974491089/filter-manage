@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ensureEnvReady, serverEnv, subscribeServerEnv } from "../lib/serverEnv";
@@ -118,6 +118,8 @@ export default function AuthModal({ open, initialEmailMode = "login", reauthenti
   const passwordTouchedRef = useRef(false);
   const savedEmailRef = useRef("");
   const passwordInputRef = useRef<HTMLInputElement>(null);
+  const emailInputRef = useRef<HTMLInputElement>(null);
+  const codeInputId = useId();
   const formGeneration = useRef(0);
   const submitPending = useRef(false);
   const emailOperation = useRef<string | null>(null);
@@ -273,18 +275,29 @@ export default function AuthModal({ open, initialEmailMode = "login", reauthenti
   }, [cancelPendingAuth, onLoggedIn, showToast, selectedProvider]);
 
   const handleSendCode = useCallback(async () => {
-    if (!email.trim() || codePending.current || submitPending.current) return;
+    if (codePending.current || submitPending.current) return;
+    const address = email.trim();
+    if (!address) {
+      const msg = "请先输入邮箱地址（支持 QQ 邮箱、Gmail）";
+      setError(msg);
+      showToast("error", msg);
+      emailInputRef.current?.focus();
+      return;
+    }
     codePending.current = true;
     setSendingCode(true);
     const generation = formGeneration.current;
-    const address = email.trim();
     setError("");
     try {
       await ensureEnvReady();
       if (!openRef.current || generation !== formGeneration.current) return;
       const env = serverEnv().apiEnv;
       const remaining = accountCodeCooldown.remaining(env, address);
-      if (remaining > 0) { setCooldown(remaining); return; }
+      if (remaining > 0) {
+        setCooldown(remaining);
+        showToast("error", `发送太频繁，请 ${remaining} 秒后再试`);
+        return;
+      }
       if (isReset) {
         await sendPasswordResetCode(address);
       } else {
@@ -301,7 +314,11 @@ export default function AuthModal({ open, initialEmailMode = "login", reauthenti
         );
       }
     } catch (err) {
-      if (openRef.current && generation === formGeneration.current && !isCancelledAuthError(err)) setError(authErrorMessage(err));
+      if (openRef.current && generation === formGeneration.current && !isCancelledAuthError(err)) {
+        const msg = authErrorMessage(err);
+        setError(msg);
+        showToast("error", msg);
+      }
     } finally {
       codePending.current = false;
       if (openRef.current) setSendingCode(false);
@@ -453,6 +470,7 @@ export default function AuthModal({ open, initialEmailMode = "login", reauthenti
               <label className="flex flex-col gap-xs">
                 <span className="text-label-md text-on-surface-variant">邮箱</span>
                 <input
+                  ref={emailInputRef}
                   className={inputClass}
                   type="email"
                   required
@@ -476,10 +494,11 @@ export default function AuthModal({ open, initialEmailMode = "login", reauthenti
               </label>
 
               {isRegister || isReset ? (
-                <label className="flex flex-col gap-xs">
-                  <span className="text-label-md text-on-surface-variant">验证码</span>
+                <div className="flex flex-col gap-xs">
+                  <label htmlFor={codeInputId} className="text-label-md text-on-surface-variant">验证码</label>
                   <div className="flex gap-xs">
                     <input
+                      id={codeInputId}
                       className={inputClass}
                       inputMode="numeric"
                       maxLength={6}
@@ -493,13 +512,13 @@ export default function AuthModal({ open, initialEmailMode = "login", reauthenti
                     <button
                       type="button"
                       onClick={() => void handleSendCode()}
-                      disabled={cooldown > 0 || submitting || sendingCode || email.trim() === ""}
+                      disabled={cooldown > 0 || submitting || sendingCode}
                       className="shrink-0 h-8 px-sm rounded-md border border-outline-variant/45 text-label-md text-on-surface-variant hover:bg-surface-variant/50 hover:text-on-surface disabled:opacity-50 disabled:pointer-events-none transition-colors"
                     >
                       {sendingCode ? "发送中…" : cooldown > 0 ? `${cooldown}s 后重发` : "发送验证码"}
                     </button>
                   </div>
-                </label>
+                </div>
               ) : null}
 
               <div className="flex flex-col gap-xs">

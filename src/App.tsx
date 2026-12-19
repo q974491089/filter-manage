@@ -801,6 +801,40 @@ function App() {
     init();
   }, [refreshConfigs]);
 
+  // 静默自启期间仅在挂载时读过一次驱动 DVC，窗口从托盘唤醒/重新聚焦时再回读一次，
+  // 避免驱动或外部工具改过数字振动但滑块仍停留在旧值；若用户当前有未保存的 DVC 编辑则不覆盖。
+  const dvcSyncStateRef = useRef({ digitalVibrance, baselineDvc: baseline.digitalVibrance });
+  dvcSyncStateRef.current = { digitalVibrance, baselineDvc: baseline.digitalVibrance };
+  const lastDvcResyncAtRef = useRef(0);
+  useEffect(() => {
+    const syncDvcOnResume = () => {
+      if (document.hidden) return;
+      const now = Date.now();
+      if (now - lastDvcResyncAtRef.current < 2000) return;
+      if (dvcSyncStateRef.current.digitalVibrance !== dvcSyncStateRef.current.baselineDvc) return;
+      lastDvcResyncAtRef.current = now;
+      const requestedDevice = selectedDeviceRef.current;
+      void invoke<number>("sync_dvc_from_driver", { deviceId: requestedDevice })
+        .then((driverDvc) => {
+          if (selectedDeviceRef.current !== requestedDevice) return;
+          if (dvcSyncStateRef.current.digitalVibrance !== dvcSyncStateRef.current.baselineDvc) return;
+          if (driverDvc !== dvcSyncStateRef.current.digitalVibrance) {
+            setDigitalVibrance(driverDvc);
+            setBaseline((prev) => ({ ...prev, digitalVibrance: driverDvc }));
+          }
+        })
+        .catch(() => {
+          /* 驱动读数暂不可用时保持界面当前值 */
+        });
+    };
+    window.addEventListener("focus", syncDvcOnResume);
+    document.addEventListener("visibilitychange", syncDvcOnResume);
+    return () => {
+      window.removeEventListener("focus", syncDvcOnResume);
+      document.removeEventListener("visibilitychange", syncDvcOnResume);
+    };
+  }, []);
+
   // 全局 JS 错误兜底：调试中任何未捕获异常 / 未处理 Promise 拒绝都进日志
   useEffect(() => {
     if (!debugActive) return;

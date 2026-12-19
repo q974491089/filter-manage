@@ -150,24 +150,56 @@ struct ProviderPayload {
 struct Scope {
     env: String,
     base: String,
+    backup_bases: Vec<String>,
     service: String,
 }
 impl Scope {
     fn current() -> Self {
-        let base = server_env::market_api_base().to_string();
-        let env = if base == server_env::STAGING_API {
+        let ordered = server_env::ordered_market_api_hosts();
+        let primary = server_env::market_api_base();
+        let env = if primary == server_env::STAGING_API {
             "staging"
         } else {
             "production"
         };
+        let mut iter = ordered.into_iter().map(str::to_string);
+        let base = iter.next().unwrap_or_else(|| primary.to_string());
+        let backup_bases = iter.collect();
         Self {
             env: env.into(),
             base,
+            backup_bases,
             service: KEYRING_SERVICE.into(),
         }
     }
-    fn auth_url(&self, route: &str) -> String {
-        format!("{}/api/market/auth/{route}", self.base)
+    fn candidate_bases(&self) -> Vec<&str> {
+        let mut out = Vec::with_capacity(1 + self.backup_bases.len());
+        out.push(self.base.as_str());
+        for backup in &self.backup_bases {
+            if !backup.is_empty() && !out.iter().any(|existing| *existing == backup.as_str()) {
+                out.push(backup.as_str());
+            }
+        }
+        out
+    }
+    /// OAuth 浏览器跳转与 link/start 固定走主域名，确保服务端按 Host 拼出的 redirect_uri
+    /// 与第三方 OAuth App 注册的回调地址一致；测试桩等非线上域名则保持原 base。
+    fn oauth_start_base(&self) -> &str {
+        if self.env == server_env::ENV_PRODUCTION
+            && server_env::PROD_MARKET_HOSTS
+                .iter()
+                .any(|host| *host == self.base.as_str())
+        {
+            server_env::PROD_MARKET_API
+        } else {
+            &self.base
+        }
+    }
+    fn auth_url_on(base: &str, route: &str) -> String {
+        format!("{base}/api/market/auth/{route}")
+    }
+    fn oauth_start_url(&self, route: &str) -> String {
+        Self::auth_url_on(self.oauth_start_base(), route)
     }
     fn entry(&self) -> Result<keyring::Entry, String> {
         keyring::Entry::new(&self.service, &format!("auth_session:{}", self.env))
@@ -422,13 +454,84 @@ fn emit_invalidation(app: &tauri::AppHandle, scope: &Scope, err: &str) {
 }
 
 fn client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
+    server_env::http_client_builder()
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "无法创建登录网络连接".into())
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailoverPolicy {
+    /// 幂等 GET：任何网络传输错误或 Cloudflare 边缘不可达状态码均可切换备用域名。
+    Idempotent,
+    /// 非幂等写请求（send-code / register / login / refresh 等）：
+    /// 仅在尚未送达源站的连接/DNS/TLS 失败（`err.is_connect()`）或 CF 源站连接错误
+    /// （522/523/525/526/530）时切备，绝不在读超时、524、500/502/503 或 4xx 时重试。
+    ConnectOnly,
+}
+
+fn should_failover_error(policy: FailoverPolicy, err: &reqwest::Error) -> bool {
+    match policy {
+        FailoverPolicy::Idempotent => true,
+        FailoverPolicy::ConnectOnly => err.is_connect(),
+    }
+}
+
+fn should_failover_status(policy: FailoverPolicy, status: reqwest::StatusCode) -> bool {
+    match policy {
+        FailoverPolicy::Idempotent => {
+            matches!(status.as_u16(), 520 | 521 | 522 | 523 | 524 | 525 | 526 | 530)
+        }
+        FailoverPolicy::ConnectOnly => {
+            matches!(status.as_u16(), 522 | 523 | 525 | 526 | 530)
+        }
+    }
+}
+
+async fn send_with_failover<F>(
+    scope: &Scope,
+    policy: FailoverPolicy,
+    mut build: F,
+) -> Result<reqwest::Response, reqwest::Error>
+where
+    F: FnMut(&str) -> reqwest::RequestBuilder,
+{
+    let bases = scope.candidate_bases();
+    let total = bases.len();
+    let mut last_err: Option<reqwest::Error> = None;
+    for (idx, base) in bases.into_iter().enumerate() {
+        let has_next = idx + 1 < total;
+        match build(base).send().await {
+            Ok(response) => {
+                if has_next && should_failover_status(policy, response.status()) {
+                    eprintln!(
+                        "[auth] market host {base} returned HTTP {}, trying backup",
+                        response.status().as_u16()
+                    );
+                    continue;
+                }
+                server_env::remember_preferred_market_host(base);
+                return Ok(response);
+            }
+            Err(err) => {
+                if has_next && should_failover_error(policy, &err) {
+                    eprintln!(
+                        "[auth] market host {base} failed (connect={} timeout={}), trying backup",
+                        err.is_connect(),
+                        err.is_timeout()
+                    );
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(last_err.expect("Scope::candidate_bases is always non-empty"))
+}
+
 fn valid_token(value: &str) -> bool {
     value.len() == 43
         && value
@@ -457,12 +560,12 @@ async fn api_error(resp: reqwest::Response) -> String {
     }
 }
 async fn post_json(scope: &Scope, route: &str, body: &Value) -> Result<reqwest::Response, String> {
-    client()?
-        .post(scope.auth_url(route))
-        .json(body)
-        .send()
-        .await
-        .map_err(|_| "网络请求失败，请检查网络后重试".into())
+    let http = client()?;
+    send_with_failover(scope, FailoverPolicy::ConnectOnly, |base| {
+        http.post(Scope::auth_url_on(base, route)).json(body)
+    })
+    .await
+    .map_err(|_| "网络请求失败，请检查网络后重试".into())
 }
 async fn authenticated_response(
     scope: &Scope,
@@ -478,11 +581,12 @@ async fn authenticated_response(
     Err(err)
 }
 async fn providers(scope: &Scope) -> Result<Vec<AuthProvider>, String> {
-    let response = client()?
-        .get(scope.auth_url("providers"))
-        .send()
-        .await
-        .map_err(|_| "网络请求失败，请检查网络后重试".to_string())?;
+    let http = client()?;
+    let response = send_with_failover(scope, FailoverPolicy::Idempotent, |base| {
+        http.get(Scope::auth_url_on(base, "providers"))
+    })
+    .await
+    .map_err(|_| "网络请求失败，请检查网络后重试".to_string())?;
     if !response.status().is_success() {
         return Err(api_error(response).await);
     }
@@ -497,12 +601,17 @@ async fn providers(scope: &Scope) -> Result<Vec<AuthProvider>, String> {
 pub async fn auth_get_providers() -> Result<Vec<AuthProvider>, String> {
     providers(&Scope::current()).await
 }
-fn ensure_client_login_enabled() -> Result<(), String> {
+async fn ensure_client_login_enabled() -> Result<(), String> {
     if crate::features::client_login_enabled() {
-        Ok(())
-    } else {
-        Err("登录功能暂未开放，请稍后再试".into())
+        return Ok(());
     }
+    if crate::features::client_login_gate_pending() {
+        let _ = crate::features::fetch_feature_flags().await;
+        if crate::features::client_login_enabled() {
+            return Ok(());
+        }
+    }
+    Err("登录功能暂未开放，请稍后再试".into())
 }
 
 pub(crate) fn current_owner_key() -> Option<String> {
@@ -516,7 +625,7 @@ pub(crate) fn current_owner_key() -> Option<String> {
 
 #[tauri::command]
 pub async fn auth_send_email_code(email: String) -> Result<Value, String> {
-    ensure_client_login_enabled()?;
+    ensure_client_login_enabled().await?;
     let scope = Scope::current();
     let response = post_json(&scope, "email/send-code", &json!({"email":email})).await?;
     if !response.status().is_success() {
@@ -530,7 +639,7 @@ pub async fn auth_send_email_code(email: String) -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn auth_send_password_reset_code(email: String) -> Result<Value, String> {
-    ensure_client_login_enabled()?;
+    ensure_client_login_enabled().await?;
     let scope = Scope::current();
     let response = post_json(&scope, "email/reset/send-code", &json!({"email":email})).await?;
     if !response.status().is_success() {
@@ -569,12 +678,12 @@ async fn email_auth(
 }
 fn revoke_unstored_session(scope: Scope, token: String) {
     tauri::async_runtime::spawn(async move {
-        if let Ok(client) = client() {
-            match client
-                .post(scope.auth_url("logout"))
-                .bearer_auth(token)
-                .send()
-                .await
+        if let Ok(http) = client() {
+            match send_with_failover(&scope, FailoverPolicy::ConnectOnly, |base| {
+                http.post(Scope::auth_url_on(base, "logout"))
+                    .bearer_auth(&token)
+            })
+            .await
             {
                 Ok(response)
                     if response.status().is_success()
@@ -613,7 +722,7 @@ pub async fn auth_email_register(
     operation_id: Option<String>,
     remember_password: Option<bool>,
 ) -> Result<PublicSession, String> {
-    ensure_client_login_enabled()?;
+    ensure_client_login_enabled().await?;
     let scope = Scope::current();
     let generation =
         begin_intent(operation_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()))?;
@@ -650,7 +759,7 @@ pub async fn auth_email_login(
     remember_password: Option<bool>,
     use_saved_password: Option<bool>,
 ) -> Result<PublicSession, String> {
-    ensure_client_login_enabled()?;
+    ensure_client_login_enabled().await?;
     let scope = Scope::current();
     let generation =
         begin_intent(operation_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()))?;
@@ -695,7 +804,7 @@ pub async fn auth_reset_email_password(
     operation_id: Option<String>,
     remember_password: Option<bool>,
 ) -> Result<PublicSession, String> {
-    ensure_client_login_enabled()?;
+    ensure_client_login_enabled().await?;
     let scope = Scope::current();
     let generation =
         begin_intent(operation_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()))?;
@@ -743,11 +852,12 @@ pub async fn auth_get_session(app: tauri::AppHandle) -> Result<Option<PublicSess
         emit_session(&app, &scope, None);
         return Ok(None);
     };
-    let response = client()?
-        .get(scope.auth_url("session"))
-        .bearer_auth(&stored.token)
-        .send()
-        .await;
+    let http = client()?;
+    let response = send_with_failover(&scope, FailoverPolicy::Idempotent, |base| {
+        http.get(Scope::auth_url_on(base, "session"))
+            .bearer_auth(&stored.token)
+    })
+    .await;
     let response = match response {
         Ok(response) => match authenticated_response(&scope, response).await {
             Ok(response) => response,
@@ -790,12 +900,13 @@ pub async fn auth_refresh(app: tauri::AppHandle) -> Result<PublicSession, String
         emit_invalidation(&app, &scope, &err);
         return Err(err);
     };
-    let response = client()?
-        .post(scope.auth_url("refresh"))
-        .bearer_auth(&stored.token)
-        .send()
-        .await
-        .map_err(|_| "网络请求失败，请检查网络后重试".to_string())?;
+    let http = client()?;
+    let response = send_with_failover(&scope, FailoverPolicy::ConnectOnly, |base| {
+        http.post(Scope::auth_url_on(base, "refresh"))
+            .bearer_auth(&stored.token)
+    })
+    .await
+    .map_err(|_| "网络请求失败，请检查网络后重试".to_string())?;
     let response = match authenticated_response(&scope, response).await {
         Ok(response) => response,
         Err(err) => {
@@ -839,11 +950,12 @@ pub async fn auth_logout(app: tauri::AppHandle) -> Result<(), String> {
         Ok(())
     })?;
     if let Some(stored) = stored {
-        match client()?
-            .post(scope.auth_url("logout"))
-            .bearer_auth(&stored.token)
-            .send()
-            .await
+        let http = client()?;
+        match send_with_failover(&scope, FailoverPolicy::ConnectOnly, |base| {
+            http.post(Scope::auth_url_on(base, "logout"))
+                .bearer_auth(&stored.token)
+        })
+        .await
         {
             Ok(response)
                 if response.status().is_success()
@@ -865,13 +977,15 @@ async fn bind_identity(
     contributor_id: &str,
     nickname: &str,
 ) -> Result<(), String> {
-    let response = client()?
-        .post(scope.auth_url("bind-contributor"))
-        .bearer_auth(&stored.token)
-        .json(&json!({"contributorId":contributor_id,"nickname":nickname}))
-        .send()
-        .await
-        .map_err(|_| "网络请求失败，请检查网络后重试".to_string())?;
+    let http = client()?;
+    let payload = json!({"contributorId":contributor_id,"nickname":nickname});
+    let response = send_with_failover(scope, FailoverPolicy::ConnectOnly, |base| {
+        http.post(Scope::auth_url_on(base, "bind-contributor"))
+            .bearer_auth(&stored.token)
+            .json(&payload)
+    })
+    .await
+    .map_err(|_| "网络请求失败，请检查网络后重试".to_string())?;
     authenticated_response(scope, response).await?;
     Ok(())
 }
@@ -979,24 +1093,33 @@ async fn market_request(
             body = account_body(body, session)?;
         }
     }
-    let mut request = client()?.request(
-        if method == "GET" {
-            reqwest::Method::GET
-        } else {
-            reqwest::Method::POST
-        },
-        url,
-    );
-    if let Some(session) = &stored {
-        request = request.bearer_auth(&session.token);
-    }
-    if method == "POST" {
-        request = request.json(&body);
-    }
-    let response = request
-        .send()
-        .await
-        .map_err(|_| "网络请求失败，请检查网络后重试".to_string())?;
+    let relative = match url.query() {
+        Some(q) => format!("{}?{q}", url.path()),
+        None => url.path().to_string(),
+    };
+    let req_method = if method == "GET" {
+        reqwest::Method::GET
+    } else {
+        reqwest::Method::POST
+    };
+    let policy = if req_method == reqwest::Method::GET {
+        FailoverPolicy::Idempotent
+    } else {
+        FailoverPolicy::ConnectOnly
+    };
+    let http = client()?;
+    let response = send_with_failover(scope, policy, |base| {
+        let mut request = http.request(req_method.clone(), format!("{base}{relative}"));
+        if let Some(session) = &stored {
+            request = request.bearer_auth(&session.token);
+        }
+        if req_method == reqwest::Method::POST {
+            request = request.json(&body);
+        }
+        request
+    })
+    .await
+    .map_err(|_| "网络请求失败，请检查网络后重试".to_string())?;
     let response = if stored.is_some() {
         authenticated_response(scope, response).await?
     } else if response.status().is_success() {
@@ -1209,7 +1332,7 @@ async fn plan_market_api_error(resp: reqwest::Response) -> String {
 }
 
 fn plan_market_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    server_env::http_client_builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
@@ -1219,24 +1342,35 @@ fn plan_market_client() -> Result<reqwest::Client, String> {
 
 async fn send_plan_market_http(
     http: &reqwest::Client,
+    scope: &Scope,
     method: reqwest::Method,
-    url: reqwest::Url,
+    url: &reqwest::Url,
     body: Option<&Value>,
     token: Option<&str>,
 ) -> Result<reqwest::Response, String> {
-    let mut request = http.request(method.clone(), url);
-    if let Some(bearer) = token {
-        request = request.bearer_auth(bearer);
-    }
-    if matches!(method, reqwest::Method::POST | reqwest::Method::PATCH) {
-        if let Some(payload) = body.filter(|v| !v.is_null()) {
-            request = request.json(payload);
+    let relative = match url.query() {
+        Some(q) => format!("{}?{q}", url.path()),
+        None => url.path().to_string(),
+    };
+    let policy = if method == reqwest::Method::GET {
+        FailoverPolicy::Idempotent
+    } else {
+        FailoverPolicy::ConnectOnly
+    };
+    send_with_failover(scope, policy, |base| {
+        let mut request = http.request(method.clone(), format!("{base}{relative}"));
+        if let Some(bearer) = token {
+            request = request.bearer_auth(bearer);
         }
-    }
-    request
-        .send()
-        .await
-        .map_err(|_| "网络请求失败，请检查网络后重试".to_string())
+        if matches!(method, reqwest::Method::POST | reqwest::Method::PATCH) {
+            if let Some(payload) = body.filter(|v| !v.is_null()) {
+                request = request.json(payload);
+            }
+        }
+        request
+    })
+    .await
+    .map_err(|_| "网络请求失败，请检查网络后重试".to_string())
 }
 
 async fn parse_plan_market_json(response: reqwest::Response) -> Result<Value, String> {
@@ -1297,7 +1431,7 @@ async fn plan_market_request_inner(
     match auth_mode {
         PlanMarketAuthMode::None => {
             let response =
-                send_plan_market_http(&http, req_method, url, body.as_ref(), None).await?;
+                send_plan_market_http(&http, scope, req_method, &url, body.as_ref(), None).await?;
             if !response.status().is_success() {
                 return Err(plan_market_api_error(response).await);
             }
@@ -1324,8 +1458,9 @@ async fn plan_market_request_inner(
             };
             let response = send_plan_market_http(
                 &http,
+                scope,
                 req_method.clone(),
-                url.clone(),
+                &url,
                 body.as_ref(),
                 token.as_deref(),
             )
@@ -1336,7 +1471,8 @@ async fn plan_market_request_inner(
             {
                 // Optional GET degrades gracefully to anonymous so a stale token never breaks public browsing.
                 let retry =
-                    send_plan_market_http(&http, req_method, url, body.as_ref(), None).await?;
+                    send_plan_market_http(&http, scope, req_method, &url, body.as_ref(), None)
+                        .await?;
                 if !retry.status().is_success() {
                     return Err(plan_market_api_error(retry).await);
                 }
@@ -1358,8 +1494,9 @@ async fn plan_market_request_inner(
             };
             let response = send_plan_market_http(
                 &http,
+                scope,
                 req_method,
-                url,
+                &url,
                 body.as_ref(),
                 Some(&stored.token),
             )
@@ -1481,21 +1618,28 @@ impl SyncAuthorization {
                 .map(|s| s.token)
                 .ok_or("unauthorized:未登录".into())
         })?;
-        let mut request = reqwest::Client::builder()
+        let http = server_env::http_client_builder()
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(45))
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|_| "无法创建云备份网络连接")?
-            .request(method, format!("{}{}", self.scope.base, route))
-            .bearer_auth(token);
-        if let Some(value) = body {
-            request = request.json(value);
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|_| "云备份网络请求失败，请稍后重试".to_string())?;
+            .map_err(|_| "无法创建云备份网络连接")?;
+        let policy = if method == reqwest::Method::GET {
+            FailoverPolicy::Idempotent
+        } else {
+            FailoverPolicy::ConnectOnly
+        };
+        let response = send_with_failover(&self.scope, policy, |base| {
+            let mut request = http
+                .request(method.clone(), format!("{base}{route}"))
+                .bearer_auth(&token);
+            if let Some(value) = body {
+                request = request.json(value);
+            }
+            request
+        })
+        .await
+        .map_err(|_| "云备份网络请求失败，请稍后重试".to_string())?;
         self.with_current(|| Ok(()))?;
         let response = match authenticated_response(&self.scope, response).await {
             Ok(response) => response,
@@ -1708,7 +1852,7 @@ async fn start_oauth(
     linking: bool,
     current_password: Option<String>,
 ) -> Result<OAuthStart, String> {
-    ensure_client_login_enabled()?;
+    ensure_client_login_enabled().await?;
     validate_oauth_provider(&provider)?;
     let scope = Scope::current();
     let generation = begin_intent(uuid::Uuid::new_v4().to_string())?;
@@ -1742,7 +1886,7 @@ async fn start_oauth(
     };
     let url = if let Some(owner) = &link_owner {
         let response = client()?
-            .post(scope.auth_url(&format!("{provider}/link/start")))
+            .post(scope.oauth_start_url(&format!("{provider}/link/start")))
             .bearer_auth(&owner.token)
             .json(&json!({"port":port,"currentPassword":current_password}))
             .send()
@@ -1772,7 +1916,7 @@ async fn start_oauth(
     } else {
         format!(
             "{}?port={port}",
-            scope.auth_url(&format!("{provider}/start"))
+            scope.oauth_start_url(&format!("{provider}/start"))
         )
     };
     with_current_intent(&scope, generation, || Ok(()))?;
@@ -1832,13 +1976,16 @@ async fn complete_oauth(app: tauri::AppHandle, attempt: Arc<OAuthAttempt>, ticke
     }
     let request = if let Some(owner) = &attempt.link_owner {
         match client() {
-            Ok(client) => client
-                .post(attempt.scope.auth_url("oauth/link/complete"))
-                .bearer_auth(&owner.token)
-                .json(&json!({"ticket":ticket}))
-                .send()
+            Ok(http) => {
+                let payload = json!({"ticket":ticket});
+                send_with_failover(&attempt.scope, FailoverPolicy::ConnectOnly, |base| {
+                    http.post(Scope::auth_url_on(base, "oauth/link/complete"))
+                        .bearer_auth(&owner.token)
+                        .json(&payload)
+                })
                 .await
-                .map_err(|_| "网络请求失败，请重试".into()),
+                .map_err(|_| "网络请求失败，请重试".into())
+            }
             Err(error) => Err(error),
         }
     } else {

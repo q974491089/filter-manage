@@ -186,10 +186,139 @@ fn settle_preset_sample(
     Ok(PresetSettleOutcome::Reapplied(diff))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DvcSettleOutcome {
+    Cancelled,
+    Unchanged,
+    Reapplied { actual: i32, expected: i32 },
+}
+
+/// 开机自启后的有界 DVC 回读校验：若 NVIDIA 容器或驱动在 0 秒启动后覆写了数字振动，
+/// 在颜色写门闩内确认 generation 未变后补回预期值，绝不覆盖用户手动调节或游戏规则。
+pub(crate) fn settle_dvc_if_current(
+    device_id: &str,
+    generation: u64,
+    expected_ui_level: i32,
+) -> Result<DvcSettleOutcome, String> {
+    let expected_ui_level = expected_ui_level.clamp(0, 100);
+    let _latch = COLOR_WRITE_LATCH.lock().unwrap();
+    settle_dvc_sample(
+        generation,
+        crate::process_watcher::apply_generation,
+        expected_ui_level,
+        || {
+            let (_, (min, max, _, current)) = dvc_get_info(device_id)?;
+            Ok(driver_to_ui_level(current, min, max))
+        },
+        || {
+            dvc_set_locked(device_id, expected_ui_level)?;
+            update_settings(device_id, |s| s.digital_vibrance = expected_ui_level);
+            if crate::color_backend::active_backend(device_id)
+                == crate::color_backend::Backend::Standard
+            {
+                if let Err(err) = apply_gamma_ramp_locked(device_id) {
+                    crate::debug_recorder::log(
+                        "startup-dvc-settle",
+                        format!("device={device_id} 补写 DVC 后重刷 Gamma LUT 失败：{err}"),
+                    );
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
+fn settle_dvc_sample(
+    generation: u64,
+    current: impl Fn() -> u64,
+    expected_ui_level: i32,
+    read: impl FnOnce() -> Result<i32, String>,
+    write: impl FnOnce() -> Result<(), String>,
+) -> Result<DvcSettleOutcome, String> {
+    if generation != current() {
+        return Ok(DvcSettleOutcome::Cancelled);
+    }
+    let actual = read()?;
+    // 驱动范围映射到 0..100 时可能存在 1 步量化误差（如 NVIDIA 0..63）
+    if (actual - expected_ui_level).abs() <= 1 {
+        return Ok(DvcSettleOutcome::Unchanged);
+    }
+    if generation != current() {
+        return Ok(DvcSettleOutcome::Cancelled);
+    }
+    write()?;
+    Ok(DvcSettleOutcome::Reapplied {
+        actual,
+        expected: expected_ui_level,
+    })
+}
+
 #[cfg(test)]
 mod preset_settle_tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn dvc_settle_repairs_drift_respects_quantization_and_stops_on_generation_change() {
+        let writes = Cell::new(0);
+        // 精确一致与 +/-1 量化误差不触发补写
+        for actual in [50, 49, 51] {
+            let outcome = settle_dvc_sample(
+                7,
+                || 7,
+                50,
+                || Ok(actual),
+                || {
+                    writes.set(writes.get() + 1);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(outcome, DvcSettleOutcome::Unchanged);
+        }
+        assert_eq!(writes.get(), 0);
+
+        // 驱动覆写拉高到 80 时触发补写回 50
+        let outcome = settle_dvc_sample(
+            7,
+            || 7,
+            50,
+            || Ok(80),
+            || {
+                writes.set(writes.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            DvcSettleOutcome::Reapplied {
+                actual: 80,
+                expected: 50
+            }
+        );
+        assert_eq!(writes.get(), 1);
+
+        // generation 已变更（用户操作或游戏触发）立即取消，不读也不写
+        let reads = Cell::new(0);
+        let outcome = settle_dvc_sample(
+            7,
+            || 8,
+            50,
+            || {
+                reads.set(reads.get() + 1);
+                Ok(80)
+            },
+            || {
+                writes.set(writes.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, DvcSettleOutcome::Cancelled);
+        assert_eq!(reads.get(), 0);
+        assert_eq!(writes.get(), 1);
+    }
 
     #[test]
     fn reset_curve_is_repaired_but_matching_and_quantized_curves_are_not_written() {

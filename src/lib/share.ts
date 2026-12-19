@@ -1,4 +1,4 @@
-import { serverEnv } from "./serverEnv";
+import { fetchMarket, serverEnv } from "./serverEnv";
 import { sharedAvatar } from "./shareAvatars";
 
 /**
@@ -53,11 +53,9 @@ export interface CreateSharePayload {
   avatarId?: string;
 }
 
-const base = () => serverEnv().marketApiBase;
-
 /** 服务端文件库里是否已有这份 ICC（只回布尔，不泄露其它信息）。 */
 export async function checkShareIcc(sha256: string): Promise<boolean> {
-  const res = await fetch(`${base()}/api/market/shares/check-icc`, {
+  const res = await fetchMarket("/api/market/shares/check-icc", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ sha256 }),
@@ -85,7 +83,7 @@ export async function createShare(
 ): Promise<{ slug: string; item: PublicShare }> {
   const avatarId = payload.avatarId ?? "";
   if (avatarId !== "" && !sharedAvatar(avatarId)) throw new Error("请选择内置分享头像");
-  const res = await fetch(`${base()}/api/market/shares`, {
+  const res = await fetchMarket("/api/market/shares", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -115,8 +113,8 @@ export async function createShare(
 
 /** 公开详情。分享被撤销或不存在时返回 null，调用方按「链接失效」处理。 */
 export async function getShare(slug: string): Promise<PublicShare | null> {
-  const res = await fetch(
-    `${base()}/api/market/shares/${encodeURIComponent(slug)}`,
+  const res = await fetchMarket(
+    `/api/market/shares/${encodeURIComponent(slug)}`,
   );
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`加载分享失败（HTTP ${res.status}）`);
@@ -127,7 +125,7 @@ export async function getShare(slug: string): Promise<PublicShare | null> {
 /** 导入计数 +1；失败静默（导入本身已在本地完成，不该因此报错）。 */
 export async function reportShareImport(slug: string): Promise<void> {
   try {
-    await fetch(`${base()}/api/market/shares/${encodeURIComponent(slug)}/import`, {
+    await fetchMarket(`/api/market/shares/${encodeURIComponent(slug)}/import`, {
       method: "POST",
     });
   } catch {

@@ -253,10 +253,23 @@ export function useAccountSettings(options: AccountSettingsOptions) {
     const scope = currentScope();
     if (!scope || (editor !== "email" && !(editor === "password" && usePasswordCode))) return;
     const remaining = accountCodeCooldown.remaining(scope.apiEnv, recipient);
-    if (remaining > 0) { setCooldown(remaining); return; }
+    if (remaining > 0) {
+      setCooldown(remaining);
+      latest.current.showToast("error", `发送太频繁，请 ${remaining} 秒后再试`);
+      return;
+    }
     const validation = validateAccountEmail(recipient);
-    if (validation) { setError(validation); return; }
-    if (purpose === "password_set" && !profile.emailVerified) { setError("请先验证绑定邮箱"); return; }
+    if (validation) {
+      setError(validation);
+      latest.current.showToast("error", validation);
+      return;
+    }
+    if (purpose === "password_set" && !profile.emailVerified) {
+      const msg = "请先验证绑定邮箱";
+      setError(msg);
+      latest.current.showToast("error", msg);
+      return;
+    }
     if (purpose === "email_bind" && !profile.hasPassword && profile.reauthenticationRequired) {
       handleFailure(new Error("reauthentication_required:请重新登录"));
       return;
@@ -277,7 +290,12 @@ export function useAccountSettings(options: AccountSettingsOptions) {
       setNotice(`验证码已发送，${validity}内有效，请查收邮箱（包括垃圾邮件）。`);
       latest.current.showToast("success", "验证码已发送，请查收邮箱");
     } catch (failure) {
-      if (isCurrent(ticket)) handleFailure(failure);
+      if (isCurrent(ticket)) {
+        handleFailure(failure);
+        if (!isCancelledAuthError(failure)) {
+          latest.current.showToast("error", accountSettingsErrorMessage(failure));
+        }
+      }
     } finally {
       if (guard.current.finish(ticket) && isCurrent(ticket)) setBusyAction(null);
     }

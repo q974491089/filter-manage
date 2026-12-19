@@ -3,7 +3,7 @@ import {
   hydrateRemoteAvatarCache,
   type RemoteAvatarCatalogPayload,
 } from "./avatars";
-import { ensureEnvReady, serverEnv, subscribeServerEnv } from "./serverEnv";
+import { ensureEnvReady, fetchMarket, serverEnv, subscribeServerEnv } from "./serverEnv";
 
 let inflightEnv: string | null = null;
 let inflightPromise: Promise<boolean> | null = null;
@@ -29,7 +29,6 @@ export async function syncRemoteAvatars(options?: {
   ensureEnvSubscription();
   const env = await ensureEnvReady();
   const targetEnv = env.apiEnv;
-  const base = env.marketApiBase.replace(/\/+$/, "");
 
   if (!options?.force && inflightPromise && inflightEnv === targetEnv) {
     return inflightPromise;
@@ -39,9 +38,7 @@ export async function syncRemoteAvatars(options?: {
 
   const task = (async () => {
     try {
-      const res = await fetch(`${base}/api/market/avatars`, {
-        method: "GET",
-      });
+      const res = await fetchMarket("/api/market/avatars", { method: "GET" }, env);
       if (!res.ok) return false;
       const data = (await res.json()) as RemoteAvatarCatalogPayload;
       // Ignore stale responses if the user switched environments mid-flight.

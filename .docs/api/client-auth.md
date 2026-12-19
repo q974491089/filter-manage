@@ -1,5 +1,10 @@
 # 客户端账号与登录（Client Auth）— 服务端契约
 
+> 2026-12-14 市场/账号双域名容灾、系统代理、验证码交互与冷启动门控修复（方案 A）：
+> - **线上市场双域名粘性容灾**：`server_env.rs` 新增 `PROD_MARKET_BACKUP_API`（`https://filter-manage-admin.6ya.kdns.fr`）、`PROD_MARKET_HOSTS`、`market_api_hosts()`、`ordered_market_api_hosts()`、`remember_preferred_market_host()`，并在 `RuntimeEnv` 增量暴露 `marketApiHosts`；`auth.rs` / `account.rs` / `icc.rs` 与前端 `serverEnv.ts`（`fetchMarket`）统一接入主备切换：幂等 `GET` 在传输失败或 Cloudflare 边缘不可达（520..526/530）时切备并记住首选域名；非幂等写请求（含 `send-code`、`register`、`login`、`refresh`、`security/send-code` 等）**仅在建连前失败（`err.is_connect()`）或 CF 源站连接错误（522/523/525/526/530）时顺序切备**，绝不并发双发或对读超时/524/500/502/503/4xx 重试；第三方 OAuth 浏览器跳转与 `link/start` 固定走主域名确保 `redirect_uri` 与注册回调一致；同一线上环境共用 `production` 凭据作用域，切域无感。
+> - **系统代理与超时放宽**：`server_env::http_client_builder()` 通过既有 `winreg` 读取环境变量与 Windows 系统代理注册表（始终绕过 `localhost`/`127.0.0.1`/`[::1]`），接入全部客户端 `reqwest` 通道；`auth::client()` 调整为 `connect_timeout=6s`、`timeout=20s` 覆盖 8s 同步 SMTP 发信。
+> - **冷启动门控与验证码交互**：`features::client_login_gate_pending()` + `auth::ensure_client_login_enabled().await` 消除冷启动前端按缓存显示入口时点击发码被未落定门控误拒的竞态（仍严格 fail-closed）；修复 `AuthModal.tsx` 与 `MyInfoModal.tsx` 中 `<label>` 包裹验证码发送按钮的问题，空邮箱点击改为提示并聚焦，发码失败同时弹 Toast 与内联报错。
+>
 > 2026-12-04 上线前加固（源码已完成，待合并部署与打包发布）：
 > - 新增未登录态邮箱找回密码：`POST /api/market/auth/email/reset/send-code`（防账号枚举，仅对 ACTIVE 绑定邮箱发信，共享 60s 冷却与小时限流）与 `POST /api/market/auth/email/reset-password`（独立 `email_reset_codes` 表，验证后更新密码、吊销全部历史会话并签发新会话）；客户端新增 `auth_send_password_reset_code`、`auth_reset_email_password` IPC 与登录弹窗「忘记密码？」入口，本地凭据勾选文案统一为「记住密码」。
 > - 远程开关门控闭环（端到端）：后台 `client_login` / `cloud_sync` 同时管控客户端 UI、Rust 运行时与 Go `cmd/market` 服务端（复用共享库 `feature_flags` 表，3 秒缓存 + 异常 fail-closed）；关闭后抓包伪造前端或直调 `/api/market/auth/*`（保留 `/logout` 供注销）和 `/api/market/sync*` 均返回 `503 feature_disabled`（OAuth 浏览器回调返回 503 HTML 提示页），开发模式亦严格遵循后台显式下发的 `false`，窗口聚焦自动刷新（10s 节流），市场投稿在登录关闭时自动降级匿名 `contributorId`。

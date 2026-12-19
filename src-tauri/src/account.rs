@@ -1,7 +1,7 @@
 use super::{
     cleanup_legacy, client, emit_invalidation, emit_session, invalidate, load_stored_strict,
-    revoke_unstored_session, save_stored, Account, PublicSession, Scope, Session, StoredSession,
-    AUTH_LOCK, INTENT,
+    revoke_unstored_session, save_stored, send_with_failover, Account, FailoverPolicy,
+    PublicSession, Scope, Session, StoredSession, AUTH_LOCK, INTENT,
 };
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -124,13 +124,23 @@ impl AccountAuthorization {
         body: Option<&Value>,
     ) -> Result<reqwest::Response, String> {
         self.with_current(|_| Ok(()))?;
-        let mut request = client()?
-            .request(method, self.scope.auth_url(route))
-            .bearer_auth(&self.token);
-        if let Some(body) = body {
-            request = request.json(body);
-        }
-        let response = match request.send().await {
+        let http = client()?;
+        let policy = if method == Method::GET {
+            FailoverPolicy::Idempotent
+        } else {
+            FailoverPolicy::ConnectOnly
+        };
+        let response = match send_with_failover(&self.scope, policy, |base| {
+            let mut request = http
+                .request(method.clone(), Scope::auth_url_on(base, route))
+                .bearer_auth(&self.token);
+            if let Some(body) = body {
+                request = request.json(body);
+            }
+            request
+        })
+        .await
+        {
             Ok(response) => response,
             Err(_) => {
                 return self.with_current(|_| Err("账号网络请求失败，请检查网络后重试".into()))

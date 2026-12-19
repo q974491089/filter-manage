@@ -14,9 +14,12 @@ export interface RuntimeEnv {
   apiEnv: ApiEnv;
   apiHosts: string[];
   marketApiBase: string;
+  marketApiHosts?: string[];
 }
 
 const PROD_MARKET_API = "https://filter-manage-admin.xyls.us.kg";
+const PROD_MARKET_BACKUP_API = "https://filter-manage-admin.6ya.kdns.fr";
+const PROD_MARKET_HOSTS = [PROD_MARKET_API, PROD_MARKET_BACKUP_API];
 
 // 未加载完成 / get_runtime_env 调用失败时的兜底：与线上行为完全一致
 let current: RuntimeEnv = {
@@ -24,11 +27,75 @@ let current: RuntimeEnv = {
   apiEnv: "production",
   apiHosts: [],
   marketApiBase: PROD_MARKET_API,
+  marketApiHosts: [...PROD_MARKET_HOSTS],
 };
+
+let preferredProdMarketHost = PROD_MARKET_API;
 
 /** 同步读取当前运行时环境（模块级缓存，未加载完返回线上兜底值）。 */
 export function serverEnv(): RuntimeEnv {
   return current;
+}
+
+/** 当前环境可用市场域名列表（按进程粘性首选排序：线上主备双域名，预发单域名）。 */
+export function marketApiHosts(env: RuntimeEnv = current): string[] {
+  const raw =
+    env.marketApiHosts && env.marketApiHosts.length > 0
+      ? env.marketApiHosts
+      : env.apiEnv === "staging"
+        ? [env.marketApiBase]
+        : PROD_MARKET_HOSTS;
+  const cleaned = raw.map((host) => host.replace(/\/+$/, "")).filter(Boolean);
+  if (cleaned.length <= 1 || env.apiEnv !== "production") return cleaned;
+  const idx = cleaned.indexOf(preferredProdMarketHost);
+  if (idx <= 0) return cleaned;
+  return [cleaned[idx], ...cleaned.filter((_, i) => i !== idx)];
+}
+
+const IDEMPOTENT_CF_FAILOVER_STATUSES = new Set([520, 521, 522, 523, 524, 525, 526, 530]);
+const MUTATION_CF_FAILOVER_STATUSES = new Set([522, 523, 525, 526, 530]);
+
+/**
+ * 市场接口带主备切换的 fetch：
+ * - GET/HEAD 在网络错误或 Cloudflare 边缘不可达（520..526/530）时自动切备；
+ * - POST 等写请求仅在连接层失败（TypeError）或 CF 源站建连失败（522/523/525/526/530）时切备，
+ *   不对 524/500/502/503/4xx 重试，避免重复写入。
+ */
+export async function fetchMarket(
+  path: string,
+  init?: RequestInit,
+  env: RuntimeEnv = current,
+): Promise<Response> {
+  const hosts = marketApiHosts(env);
+  const method = (init?.method ?? "GET").toUpperCase();
+  const isIdempotent = method === "GET" || method === "HEAD";
+  const failoverStatuses = isIdempotent
+    ? IDEMPOTENT_CF_FAILOVER_STATUSES
+    : MUTATION_CF_FAILOVER_STATUSES;
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+
+  let lastError: unknown;
+  for (let i = 0; i < hosts.length; i++) {
+    const host = hosts[i];
+    const hasNext = i + 1 < hosts.length;
+    try {
+      const res = await fetch(`${host}${normalizedPath}`, init);
+      if (hasNext && failoverStatuses.has(res.status)) {
+        continue;
+      }
+      if (env.apiEnv === "production") {
+        preferredProdMarketHost = host;
+      }
+      return res;
+    } catch (err) {
+      lastError = err;
+      if (hasNext && !(err instanceof DOMException && err.name === "AbortError")) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("市场接口请求失败");
 }
 
 let initPromise: Promise<RuntimeEnv> | null = null;

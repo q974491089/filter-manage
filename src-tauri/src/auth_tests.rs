@@ -82,9 +82,13 @@ async fn cloud_sync_cannot_commit_after_logout_or_account_switch() {
 pub(super) struct TestScope(pub(super) Scope);
 impl TestScope {
     pub(super) fn new(base: &str) -> Self {
+        Self::with_backups(base, Vec::new())
+    }
+    pub(super) fn with_backups(base: &str, backup_bases: Vec<String>) -> Self {
         Self(Scope {
             env: "production".into(),
             base: base.into(),
+            backup_bases,
             service: format!("filter-manage-auth-test-{}", uuid::Uuid::new_v4()),
         })
     }
@@ -1097,4 +1101,97 @@ async fn plan_market_required_mode_never_binds_contributor_and_invalidates_on_40
     assert!(requests[0].1.get("contributorId").is_none());
     assert_eq!(requests[1].0, "PATCH /api/market/plans/plan-new HTTP/1.1");
     assert_eq!(requests[2].0, "DELETE /api/market/plans/plan-new HTTP/1.1");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn market_failover_switches_get_and_connect_failed_post_without_duplicating_delivered_post() {
+    // 1. Allocate an unused port (listener dropped immediately) to trigger real TCP connect error.
+    let dead_port = {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let dead_base = format!("http://127.0.0.1:{dead_port}");
+
+    // 2. GET providers: dead primary -> succeeds on backup.
+    let (backup_base, backup_server) = mock_server_auth(
+        vec![
+            (200, json!({"providers":[{"id":"email"}]})),
+            (202, json!({"ok":true,"expiresIn":600})),
+            (202, json!({"ok":true,"expiresIn":600})),
+        ],
+        false,
+    );
+    let scope = TestScope::with_backups(&dead_base, vec![backup_base.clone()]);
+    let list = providers(&scope.0).await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, "email");
+
+    // 3. POST email/send-code: dead primary (connect refused) -> fails over once to backup.
+    let send_resp = post_json(&scope.0, "email/send-code", &json!({"email":"a@qq.com"}))
+        .await
+        .unwrap();
+    assert_eq!(send_resp.status().as_u16(), 202);
+
+    // 4. POST email/send-code: primary returns Cloudflare 522 (origin connect timed out) -> fails over to backup.
+    let (cf522_base, cf522_server) = mock_server_auth(vec![(522, json!({}))], false);
+    let scope_522 = TestScope::with_backups(&cf522_base, vec![backup_base.clone()]);
+    let send_resp_522 = post_json(&scope_522.0, "email/send-code", &json!({"email":"b@qq.com"}))
+        .await
+        .unwrap();
+    assert_eq!(send_resp_522.status().as_u16(), 202);
+    assert_eq!(cf522_server.join().unwrap().len(), 1);
+
+    let backup_reqs = backup_server.join().unwrap();
+    assert_eq!(backup_reqs.len(), 3);
+    assert_eq!(backup_reqs[0].0, "GET /api/market/auth/providers HTTP/1.1");
+    assert_eq!(backup_reqs[1].0, "POST /api/market/auth/email/send-code HTTP/1.1");
+    assert_eq!(backup_reqs[2].0, "POST /api/market/auth/email/send-code HTTP/1.1");
+
+    // 5. POST email/send-code: primary returns 502/524/400 (already reached edge/origin) -> MUST NOT retry backup.
+    let (origin_err_base, origin_err_server) = mock_server_auth(
+        vec![
+            (502, json!({"error":"email_delivery_failed","message":"验证码发送失败"})),
+            (524, json!({})),
+            (400, json!({"message":"邮箱格式不正确"})),
+        ],
+        false,
+    );
+    // Use an unreachable dead_base as backup: if retry happened it would return Err instead of original status.
+    let no_retry_scope = TestScope::with_backups(&origin_err_base, vec![dead_base]);
+    for expected in [502u16, 524u16, 400u16] {
+        let resp = post_json(&no_retry_scope.0, "email/send-code", &json!({"email":"c@qq.com"}))
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), expected);
+    }
+    assert_eq!(origin_err_server.join().unwrap().len(), 3);
+
+    // 6. GET providers DOES fail over on 524 (idempotent read).
+    let (cf524_base, cf524_server) = mock_server_auth(vec![(524, json!({}))], false);
+    let (ok_get_base, ok_get_server) =
+        mock_server_auth(vec![(200, json!({"providers":[{"id":"email"}]}))], false);
+    let get_524_scope = TestScope::with_backups(&cf524_base, vec![ok_get_base]);
+    let list = providers(&get_524_scope.0).await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(cf524_server.join().unwrap().len(), 1);
+    assert_eq!(ok_get_server.join().unwrap().len(), 1);
+}
+
+#[test]
+fn oauth_start_base_always_pins_production_to_primary_domain() {
+    let prod_backup = Scope {
+        env: server_env::ENV_PRODUCTION.into(),
+        base: server_env::PROD_MARKET_BACKUP_API.into(),
+        backup_bases: vec![server_env::PROD_MARKET_API.into()],
+        service: "test".into(),
+    };
+    assert_eq!(prod_backup.oauth_start_base(), server_env::PROD_MARKET_API);
+
+    let staging = Scope {
+        env: server_env::ENV_STAGING.into(),
+        base: server_env::STAGING_API.into(),
+        backup_bases: Vec::new(),
+        service: "test".into(),
+    };
+    assert_eq!(staging.oauth_start_base(), server_env::STAGING_API);
 }

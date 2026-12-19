@@ -7,7 +7,7 @@ import {
   pickUniquePresetName,
   type DisplayModeList,
 } from "../lib/planImport";
-import { serverEnv } from "../lib/serverEnv";
+import { fetchMarket, serverEnv } from "../lib/serverEnv";
 import {
   getShare,
   parseShareSlug,
@@ -112,8 +112,8 @@ export default function ImportShareModal({
     let cancelled = false;
     void (async () => {
       try {
-        const res = await fetch(
-          `${serverEnv().marketApiBase}/api/market/shares/${encodeURIComponent(share.slug)}/icc`,
+        const res = await fetchMarket(
+          `/api/market/shares/${encodeURIComponent(share.slug)}/icc`,
         );
         if (!res.ok) return;
         const encoded = bytesBase64(await res.arrayBuffer());

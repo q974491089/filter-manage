@@ -745,7 +745,7 @@ fn emit_auto_state_sync(app: &tauri::AppHandle, owner_key: Option<&str>) {
 }
 
 fn network_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    crate::server_env::http_client_builder()
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::none())

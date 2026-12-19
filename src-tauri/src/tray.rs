@@ -143,9 +143,20 @@ pub(crate) fn apply_default_config_from(source: &str) -> Result<(), String> {
         } else {
             icc::restore_default_icc(Some(device.clone())).and_then(|()| {
                 nvidia::replace_settings(&device, nvidia::NvidiaSettings::default());
+                if let Err(err) = nvidia::dvc_set_locked(&device, 50) {
+                    eprintln!("[apply] default DVC restore skipped: {err}");
+                }
                 nvidia::apply_gamma_ramp_locked(&device)
             })
         };
+        if source == "startup" && result.is_ok() {
+            crate::color_backend::schedule_startup_dvc_settle(
+                &device,
+                "__default__",
+                crate::process_watcher::apply_generation(),
+                50,
+            );
+        }
         result
     }
 }
@@ -287,6 +298,7 @@ fn apply_color_config_locked_with_source(
 
     // 启动/托盘/快捷键在标准后端更新 WCS 关联后，Windows 校准加载器可能延迟重写 LUT；
     // 复用手动方案的 250ms/750ms 有界补写（进程监听自带 120s 恢复调度，避免重复）。
+    let generation = crate::process_watcher::apply_generation();
     if source != "process-watcher"
         && crate::color_backend::active_backend(&did) == crate::color_backend::Backend::Standard
     {
@@ -294,10 +306,21 @@ fn apply_color_config_locked_with_source(
             crate::color_backend::schedule_preset_settle(
                 &did,
                 &cfg.name,
-                crate::process_watcher::apply_generation(),
+                generation,
                 expected,
             );
         }
+    }
+
+    // 开机自启时 NVIDIA 容器 / 驱动插件可能在 0 秒启动后覆写数字振动；
+    // 补一次有界回读（+1.2s/+3.5s/+7.0s），若期间已有手动调节或游戏规则触发会自动取消。
+    if source == "startup" {
+        crate::color_backend::schedule_startup_dvc_settle(
+            &did,
+            &cfg.name,
+            generation,
+            cfg.digital_vibrance.clamp(0, 100),
+        );
     }
 
     Ok(did)

@@ -64,7 +64,7 @@ pub struct Announcement {
 pub async fn get_announcements() -> Result<Vec<Announcement>, String> {
     let hosts = server_env::update_api_hosts();
 
-    let client = match reqwest::Client::builder()
+    let client = match server_env::http_client_builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
         .build()

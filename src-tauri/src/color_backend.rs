@@ -743,6 +743,59 @@ pub async fn set_display_color_backend(
 // This is independent of debug recording and never restarts ICC, DVC or resolution.
 const PRESET_SETTLE_DELAYS_MS: [u64; 2] = [250, 750];
 
+// 开机自启时 NVIDIA 容器 / 驱动插件可能在 0 秒启动后延迟 1~6 秒恢复旧 DVC，
+// 做三次有界回读并在 generation 未变时补回预期值。
+const STARTUP_DVC_SETTLE_DELAYS_MS: [u64; 3] = [1200, 3500, 7000];
+
+pub(crate) fn schedule_startup_dvc_settle(
+    device_id: &str,
+    name: &str,
+    generation: u64,
+    expected_dvc: i32,
+) {
+    let device_id = device_id.to_string();
+    let name = name.to_string();
+    let expected_dvc = expected_dvc.clamp(0, 100);
+    if let Err(error) = std::thread::Builder::new()
+        .name("startup-dvc-settle".into())
+        .spawn(move || {
+            let mut previous_ms = 0;
+            for delay_ms in STARTUP_DVC_SETTLE_DELAYS_MS {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms - previous_ms));
+                previous_ms = delay_ms;
+                match nvidia::settle_dvc_if_current(&device_id, generation, expected_dvc) {
+                    Ok(nvidia::DvcSettleOutcome::Cancelled) => return,
+                    Ok(nvidia::DvcSettleOutcome::Unchanged) => {
+                        crate::debug_recorder::log(
+                            "startup-dvc-settle",
+                            format!("启动方案 '{name}' device={device_id} generation={generation} +{delay_ms}ms DVC={expected_dvc} 保持正常"),
+                        );
+                    }
+                    Ok(nvidia::DvcSettleOutcome::Reapplied { actual, expected }) => {
+                        let msg = format!(
+                            "启动方案 '{name}' device={device_id} generation={generation} +{delay_ms}ms 检测到驱动 DVC 偏离（当前={actual} 预期={expected}），已自动补回"
+                        );
+                        crate::debug_recorder::log("startup-dvc-settle", msg.clone());
+                        eprintln!("[startup-dvc-settle] {msg}");
+                    }
+                    Err(error) => {
+                        // 驱动接口在开机早期可能尚未就绪，留痕后继续下一轮有界探测
+                        crate::debug_recorder::log(
+                            "startup-dvc-settle",
+                            format!("启动方案 '{name}' device={device_id} +{delay_ms}ms DVC 回读暂不可用：{error}"),
+                        );
+                        eprintln!(
+                            "[startup-dvc-settle] device={device_id} +{delay_ms}ms probe failed: {error}"
+                        );
+                    }
+                }
+            }
+        })
+    {
+        crate::debug_recorder::log("startup-dvc-settle", format!("无法启动开机 DVC 校验：{error}"));
+    }
+}
+
 pub(crate) fn schedule_preset_settle(
     device_id: &str,
     name: &str,
